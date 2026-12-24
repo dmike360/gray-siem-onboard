@@ -1,0 +1,322 @@
+# Category defaults: what a category of product is for, and generic starter detections
+# written against Gray field names. A catalogue entry's own starter_detections come first
+# (the starter cap is 4). Category rules only ship if they fire on a tagged fixture event
+# and stay silent on the safe ones, like every other detection.
+
+version: 1
+
+categories:
+  firewall:
+    title: Firewalls and network security gateways
+    expected_events_per_min: 500
+    silence_window_min: 10
+    detections:
+      - id: cat_fw_admin_login_failure
+        title: Firewall management login failure
+        description: A login to the firewall's management plane failed. Bursts against one admin account or from one IP indicate brute force against the device itself.
+        level: medium
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, logon, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Admins mistyping passwords]
+      - id: cat_fw_config_change
+        title: Firewall configuration changed
+        description: The device configuration or policy was changed. Every change should match a change ticket.
+        level: medium
+        tags: [attack.defense_evasion, attack.t1562.004]
+        detection:
+          selection:
+            action|contains: [config, policy, rule]
+            status: success
+          condition: selection
+        falsepositives: [Approved change windows]
+  network:
+    title: Routers, switches, wireless and load balancers
+    expected_events_per_min: 50
+    silence_window_min: 30
+    detections:
+      - id: cat_net_admin_login_failure
+        title: Network device login failure
+        description: A login to a network device failed.
+        level: medium
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, logon, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Monitoring systems with stale credentials]
+      - id: cat_net_config_change
+        title: Network device configuration changed
+        description: Running configuration changed. Compare with the change calendar.
+        level: medium
+        tags: [attack.defense_evasion, attack.t1562]
+        detection:
+          selection:
+            action|contains: [config]
+          condition: selection
+        falsepositives: [Automation (Ansible, NetBox) pushing approved changes]
+  endpoint:
+    title: Endpoint protection, EDR and host telemetry
+    expected_events_per_min: 100
+    silence_window_min: 30
+    detections:
+      - id: cat_edr_malware_detected
+        title: Endpoint threat detected
+        description: The endpoint product reported a threat. Triage whether it was blocked or only detected.
+        level: high
+        tags: [attack.execution]
+        detection:
+          selection:
+            action|contains: [malware, threat, detect, quarantine, virus, ransomware]
+          condition: selection
+        falsepositives: [Test files such as EICAR, security tooling]
+      - id: cat_edr_protection_disabled
+        title: Endpoint protection disabled or tampered
+        description: Protection was turned off, uninstalled or tampered with, a common step before ransomware.
+        level: critical
+        tags: [attack.defense_evasion, attack.t1562.001]
+        detection:
+          selection:
+            action|contains: [disable, uninstall, tamper, stop]
+          condition: selection
+        falsepositives: [IT uninstalling during a planned migration]
+  identity:
+    title: Identity providers, directories and SSO
+    expected_events_per_min: 30
+    silence_window_min: 30
+    detections:
+      - id: cat_idp_login_failure
+        title: Authentication failure
+        description: A sign-in failed. Bursts per user or per IP indicate password spraying or brute force.
+        level: low
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, logon, signin, sign-in, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Users mistyping passwords]
+      - id: cat_idp_privilege_change
+        title: Privileged group or role change
+        description: A user was added to a privileged group or role.
+        level: high
+        tags: [attack.persistence, attack.t1098]
+        detection:
+          selection:
+            action|contains: [role, admin, privilege, group.add, member]
+            status: success
+          condition: selection
+        falsepositives: [Approved access requests]
+  pam:
+    title: Privileged access management (vaults, session managers)
+    expected_events_per_min: 10
+    silence_window_min: 30
+    detections:
+      - id: cat_pam_login_failure
+        title: Privileged access manager login failure
+        description: A login to the PAM platform failed. The PAM holds the keys to everything; repeated failures need attention.
+        level: medium
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [logon, login, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Users mistyping passwords or MFA codes]
+      - id: cat_pam_access_granted
+        title: Access to a privileged vault or safe granted
+        description: Someone was granted access to stored privileged credentials.
+        level: high
+        tags: [attack.privilege_escalation, attack.t1098]
+        detection:
+          selection:
+            action|contains: [owner, member, permission, grant]
+            status: success
+          condition: selection
+        falsepositives: [Approved access requests]
+  cloud:
+    title: Cloud control planes and cloud security services
+    expected_events_per_min: 100
+    silence_window_min: 30
+    detections:
+      - id: cat_cloud_login_failure
+        title: Cloud console or API authentication failure
+        description: A cloud sign-in or API authentication failed.
+        level: low
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, signin, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Expired CLI sessions]
+      - id: cat_cloud_iam_change
+        title: Cloud IAM policy or role changed
+        description: An identity or permission change in the cloud control plane.
+        level: high
+        tags: [attack.persistence, attack.t1098]
+        detection:
+          selection:
+            action|contains: [policy, role, iam, permission]
+            status: success
+          condition: selection
+        falsepositives: [Infrastructure-as-code pipelines]
+  saas:
+    title: SaaS applications (collaboration, code hosting, CRM)
+    expected_events_per_min: 20
+    silence_window_min: 60
+    detections:
+      - id: cat_saas_login_failure
+        title: SaaS sign-in failure
+        description: A sign-in to the SaaS application failed.
+        level: low
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, signin, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Users mistyping passwords]
+      - id: cat_saas_admin_change
+        title: SaaS admin or permission change
+        description: An administrative or permission change in the SaaS application.
+        level: medium
+        tags: [attack.persistence, attack.t1098]
+        detection:
+          selection:
+            action|contains: [admin, role, permission, owner]
+          condition: selection
+        falsepositives: [Approved admin work]
+  server:
+    title: Operating systems, web servers, databases and middleware
+    expected_events_per_min: 50
+    silence_window_min: 30
+    detections:
+      - id: cat_srv_auth_failure
+        title: Server or service authentication failure
+        description: A login to the server or service failed.
+        level: low
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, logon, auth, password]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Scripts with stale credentials]
+      - id: cat_srv_privilege_use
+        title: Privileged command or account change
+        description: sudo/su use, or a user or grant change on the service.
+        level: medium
+        tags: [attack.privilege_escalation, attack.t1548]
+        detection:
+          selection:
+            action|contains: [sudo, grant, useradd, usermod, privilege, admin]
+          condition: selection
+        falsepositives: [Administrators doing routine work]
+  email:
+    title: Email security gateways and mail servers
+    expected_events_per_min: 100
+    silence_window_min: 30
+    detections:
+      - id: cat_mail_malicious_blocked
+        title: Malicious email detected
+        description: The gateway classified a message as phishing or malware.
+        level: medium
+        tags: [attack.initial_access, attack.t1566]
+        detection:
+          selection:
+            action|contains: [phish, malware, virus, spoof, impersonation]
+          condition: selection
+        falsepositives: [Simulated phishing campaigns]
+      - id: cat_mail_forwarding_rule
+        title: Mailbox forwarding or rule created
+        description: A rule that forwards or hides mail was created, a common business-email-compromise step.
+        level: high
+        tags: [attack.collection, attack.t1114.003]
+        detection:
+          selection:
+            action|contains: [forward, inboxrule, transport rule]
+          condition: selection
+        falsepositives: [Users setting out-of-office forwarding]
+  dns:
+    title: DNS servers and DNS security
+    expected_events_per_min: 1000
+    silence_window_min: 10
+    detections:
+      - id: cat_dns_blocked_domain
+        title: DNS request to a blocked or malicious domain
+        description: A client resolved a domain that the DNS security layer classified as malicious.
+        level: medium
+        tags: [attack.command_and_control, attack.t1071.004]
+        detection:
+          selection:
+            status: denied
+          condition: selection
+        falsepositives: [Category blocks (ads, social) on the same policy]
+      - id: cat_dns_zone_change
+        title: DNS zone transfer or zone change
+        description: A zone transfer or dynamic update; unexpected ones reveal or alter internal names.
+        level: medium
+        tags: [attack.discovery, attack.t1590.002]
+        detection:
+          selection:
+            action|contains: [axfr, ixfr, zone, update]
+          condition: selection
+        falsepositives: [Secondary DNS servers]
+  infrastructure:
+    title: Virtualisation, backup and infrastructure management
+    expected_events_per_min: 20
+    silence_window_min: 60
+    detections:
+      - id: cat_infra_login_failure
+        title: Infrastructure console login failure
+        description: A login to a hypervisor, backup or management console failed.
+        level: medium
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, logon, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Monitoring with stale credentials]
+      - id: cat_infra_destructive_action
+        title: Destructive infrastructure action
+        description: Snapshots, backups or VMs deleted, or a datastore removed. Ransomware operators target backups first.
+        level: high
+        tags: [attack.impact, attack.t1490]
+        detection:
+          selection:
+            action|contains: [delete, remove, destroy, purge]
+          condition: selection
+        falsepositives: [Retention jobs, approved decommissioning]
+  application:
+    title: Custom and business applications
+    expected_events_per_min: 20
+    silence_window_min: 30
+    detections:
+      - id: cat_app_login_failure
+        title: Application login failure
+        description: An application login failed.
+        level: low
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: [login, signin, auth]
+            status: [failure, denied]
+          condition: selection
+        falsepositives: [Users mistyping passwords]
+      - id: cat_app_privilege_change
+        title: Application role or permission granted
+        description: A role or permission was granted inside the application.
+        level: medium
+        tags: [attack.privilege_escalation, attack.t1098]
+        detection:
+          selection:
+            action|contains: [role, permission, grant, admin]
+            status: success
+          condition: selection
+        falsepositives: [Approved onboarding]

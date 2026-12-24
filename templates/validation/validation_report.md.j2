@@ -1,0 +1,124 @@
+{#- Validation report template. Pinned and reviewed. Context: agent/validate.py::render_report.
+    Deterministic: no timestamps, no run ids. -#}
+# Validation report: `{{ r.source }}`
+
+**Result: {{ "PASS" if r.passed else "FAIL" }}**
+
+| | |
+|---|---|
+| Required-field coverage | {{ r.required_coverage_pct }}% |
+| Vendor fields mapped to Gray schema | {{ r.vendor_field_coverage_pct }}% (the rest pass through under `unmapped.*`) |
+| Fixture events | {{ r.events_total }} ({{ r.safe_events }} in the safe subset) |
+| Fixtures | {{ r.fixtures | join(", ") or "none" }} |
+| Parser template | `{{ r.parser_template }}` |
+| Detections passing | {{ r.detections | selectattr("passed") | list | length }}/{{ r.detections | length }} |
+| fixture_only | {{ r.fixture_only | lower }} |
+| degraded_discovery | {{ r.degraded_discovery | lower }} |
+
+Parsing uses the reference executor (`agent/parser_gen.py::run_parser`) that `parser.vrl`
+is rendered from. Run `vector vrl` against `parser.vrl` before merging.
+
+## Checks
+
+| Check | Result | Detail |
+|---|---|---|
+{% for c in r.checks %}
+| {{ c.name }} | {{ "pass" if c.passed else "**FAIL**" }} | {{ c.detail }} |
+{% endfor %}
+
+{% if r.failures %}
+## Failures
+
+{% for f in r.failures %}
+- {{ f }}
+{% endfor %}
+
+{% endif %}
+## Security-relevant field coverage
+
+| Field | Present in events |
+|---|---|
+{% for f, pct in r.security_coverage.items() %}
+| `{{ f }}` | {{ pct }}% |
+{% endfor %}
+
+## {{ unmapped_fields_heading }}
+
+{% if r.unmapped_fields %}
+These vendor fields have no Gray schema field. They are kept under `unmapped.*`,
+not dropped. Review each one: map it (schema change), keep it as passthrough, or
+mask it if it carries PII or financial data.
+
+| Field | Events |
+|---|---|
+{% for u in r.unmapped_fields %}
+| `{{ u.field }}` | {{ u.events }}/{{ r.events_total }} |
+{% endfor %}
+{% else %}
+None: every vendor field in the fixtures maps to a Gray schema field.
+{% endif %}
+
+## {{ unmapped_severity_heading }}
+
+{% if r.unmapped_severities %}
+These vendor severity values have no entry in `config/severity_mapping.yaml`.
+The default was applied; add a mapping if the default is wrong.
+
+| Vendor value | Events | Default applied |
+|---|---|---|
+{% for s in r.unmapped_severities %}
+| `{{ s.value }}` | {{ s.count }} | {{ s.default_applied }} |
+{% endfor %}
+{% else %}
+None: every vendor severity in the fixtures has a mapping.
+{% endif %}
+
+## Detections
+
+| Rule | Level | Fires on events | Safe-subset hits | Result |
+|---|---|---|---|---|
+{% for d in r.detections %}
+| `{{ d.rule_id }}` ({{ d.path }}) | {{ d.level }} | {{ d.positives | join(", ") or "none" }} | {{ d.safe_hits | join(", ") or "0" }} | {{ "pass" if d.passed else "**FAIL**" }} |
+{% else %}
+| none generated | | | | **FAIL** |
+{% endfor %}
+
+{% if r.rejected_detections %}
+### Knowledge-base rules not generated
+
+{% for d in r.rejected_detections %}
+- `{{ d.rule_id }}`: {{ d.reason }}
+{% endfor %}
+
+{% endif %}
+{% if r.wazuh %}
+## Wazuh rules
+
+`{{ r.wazuh.rules_path }}`: base rule {{ r.wazuh.base_rule }} (level {{ r.wazuh.base_level }}) matches every event;
+rule ids from {{ r.wazuh.rule_id_origin }}. Hits were checked by parsing the rendered XML and
+evaluating it against the normalised fixtures; confirm with `wazuh-logtest` (see `wazuh/README.md`).
+
+| Wazuh rule | Level | From Sigma rule |
+|---|---|---|
+{% for w in r.wazuh.rules %}
+| {{ w.id }} | {{ w.level }} | `{{ w.sigma_rule_id }}` |
+{% endfor %}
+
+{% endif %}
+## Per-event results
+
+Event index is the 0-based line in the fixture file(s). Safe events come from the `{{ fixture_tag }}.safe` tag.
+
+| # | Safe | Parsed | Severity | Missing required | Detections fired |
+|---|---|---|---|---|---|
+{% for e in r.events %}
+| {{ e.index }} | {{ "yes" if e.safe else "no" }} | {{ "yes" if e.parsed else "**no**" }} | {{ e.severity or "-" }} | {{ e.missing_required | join(", ") or "-" }} | {{ e.detections_fired | join(", ") or "-" }} |
+{% endfor %}
+
+{% if r.warnings %}
+## Warnings
+
+{% for w in r.warnings %}
+- {{ w }}
+{% endfor %}
+{% endif %}

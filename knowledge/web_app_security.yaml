@@ -1,0 +1,141 @@
+# Knowledge: web application security / admin audit logs (admin portals, back-office
+# consoles). Structured JSON audit events emitted by the application itself.
+
+family: web_app_security
+display_name: Web Application Security (admin audit log)
+default_parser_template: vector_vrl
+
+transport_options:
+  - name: vector_file_tail
+    description: Vector on the application host tails the app's security JSONL file, normalises it with parser.vrl and writes Gray-shaped JSON for the SIEM agent to read.
+    preferred: true
+  - name: http_push
+    description: The application POSTs audit events to a Vector http_server source. Use when the app runs on hosts without a local agent.
+    preferred: false
+  - name: kubernetes_logs
+    description: For containerised portals, Vector's kubernetes_logs source reads container stdout; the audit JSON sits in `message` and must be parsed first.
+    preferred: false
+
+auth_methods:
+  - name: none_local_agent
+    description: Local file tail needs no credential. The Vector and SIEM agents on the host authenticate to their managers with node identity, provisioned by platform.
+    durable_credential_in_siem: false
+    human_steps:
+      - AppSec confirms the portal writes a dedicated security/audit log (not mixed with debug logs) and its path and rotation scheme.
+      - The portal owner confirms the log never contains passwords, session tokens, MFA secrets or full PII (mask emails if policy requires).
+      - Platform installs Vector on the portal hosts and deploys the generated pipeline (wazuh/vector.toml) and parser.vrl.
+      - Platform adds the generated <localfile> block to the SIEM agent configuration on the same hosts and restarts the agent.
+  - name: http_push_bearer_short_lived
+    description: For http_push, the portal obtains a short-lived token from the internal token service (TTL <= 1h). Never a static shared secret.
+    durable_credential_in_siem: false
+    human_steps:
+      - Platform registers the portal as a log producer in the internal token service.
+      - The portal owner configures the sender to fetch and refresh the token before expiry.
+
+expected_event_types:
+  - admin.login
+  - admin.logout
+  - admin.mfa.disable
+  - admin.role.grant
+  - admin.impersonate.start
+  - admin.data.export
+  - admin.settings.view
+
+sample_schema:
+  "@timestamp": { type: string, description: "ISO-8601 UTC" }
+  host: { type: string }
+  service: { type: string }
+  level: { type: string, description: "debug, info, notice, warning, error, critical" }
+  message: { type: string }
+  event: { type: object, description: "action, outcome (success/failure/denied), reason" }
+  actor: { type: object, description: "id, email, role of the admin performing the action" }
+  client: { type: object, description: "ip, user_agent" }
+  target: { type: object, description: "type, id of the object acted on" }
+  auth: { type: object, description: "mfa (bool), method" }
+  request_id: { type: string }
+
+field_hints:
+  timestamp: ["@timestamp", timestamp, time, ts]
+  host: [host, hostname, node]
+  message: [message, msg]
+  src_ip: [client.ip, client_ip, remote_addr]
+  user_id: [actor.id, user_id, actor.email]
+  user_name: [actor.email, actor.name]
+  user_type: [actor.role]
+  action: [event.action, action]
+  user_agent: [client.user_agent, user_agent]
+  request_id: [request_id, trace_id]
+  outcome_reason: [event.reason]
+  target_name: [target.id, target.name]
+  event_type: [event.category, service]
+  vendor_severity: [level, severity]
+
+status_rules:
+  vendor_field_candidates: [event.outcome, outcome, result]
+  map:
+    success: success
+    ok: success
+    failure: failure
+    failed: failure
+    error: failure
+    denied: denied
+    forbidden: denied
+  default: unknown
+
+message_template: "{event.action} by {actor.id} from {client.ip}: {event.outcome}"
+
+known_gotchas:
+  - "Behind a load balancer the app often logs the proxy address as client.ip. Confirm the app reads X-Forwarded-For from the trusted proxy only, or every src_ip-based detection is blind."
+  - Failed logins for unknown usernames usually carry no actor.id. Keep the attempted username (masked if required) so credential-stuffing bursts can still be grouped.
+  - During impersonation, actions are often attributed to the impersonated user. The log must keep the real actor (e.g. actor.impersonator) or post-impersonation abuse is untraceable.
+  - Apps log in local time more often than infrastructure does. A timestamp without an offset is treated as UTC by the parser; verify the portal emits Z or an explicit offset.
+  - Audit logs mixed with debug output explode volume and bury security events. Require a dedicated audit stream before onboarding.
+
+recommended_starter_detections:
+  - id: webapp_admin_login_failure
+    title: Admin portal login failure
+    description: An admin login failed. Single failures are noise; bursts from one IP or against one account indicate credential stuffing against the portal.
+    level: low
+    tags: [attack.credential_access, attack.t1110]
+    detection:
+      selection:
+        action: [admin.login, login]
+        status: [failure, denied]
+      condition: selection
+    falsepositives: [Admins mistyping passwords or TOTP codes]
+  - id: webapp_mfa_disabled
+    title: MFA disabled on an admin account
+    description: MFA was turned off for an admin account. A common step after account takeover, so the attacker can log in without the second factor.
+    level: high
+    tags: [attack.persistence, attack.t1556.006]
+    detection:
+      selection:
+        action|endswith: .mfa.disable
+      condition: selection
+    falsepositives: [Helpdesk-approved factor reset after device loss]
+  - id: webapp_privilege_granted
+    title: Admin role or privilege granted
+    description: A role was granted inside the portal. In-app privilege changes are invisible to the IdP and must be reviewed against an access request.
+    level: high
+    tags: [attack.privilege_escalation, attack.t1098]
+    detection:
+      selection:
+        action: [admin.role.grant, admin.role.assign, user.role.grant]
+        status: success
+      condition: selection
+    falsepositives: [Approved onboarding of new administrators]
+  - id: webapp_impersonation_started
+    title: Admin started impersonating a user
+    description: An admin began an impersonation session. Legitimate for support, but every session should map to a ticket; unexplained sessions are a fraud and insider risk.
+    level: high
+    tags: [attack.privilege_escalation, attack.t1078]
+    detection:
+      selection:
+        action|contains: impersonate.start
+        status: success
+      condition: selection
+    falsepositives: [Support agents working a customer ticket]
+
+health_defaults:
+  expected_events_per_min: 20
+  silence_window_min: 30

@@ -1,0 +1,362 @@
+# Catalogue: cloud control planes, cloud security services and SaaS applications.
+# DRAFT entries unless `curation: curated`; see network_security.yaml header.
+
+version: 1
+
+products:
+  - id: aws_cloudtrail
+    vendor: Amazon Web Services
+    product: AWS CloudTrail
+    category: cloud
+    curation: curated
+    knowledge_family: aws
+    aliases: [cloudtrail, aws cloudtrail, aws audit]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [eventVersion, eventSource, eventName], weight: 1.0}
+    transports: [s3_sqs, wazuh_module_aws]
+    recommended_transport: s3_sqs
+    wazuh_native: The Wazuh AWS module reads CloudTrail from S3 (bucket type cloudtrail) with a built-in ruleset.
+    defaults: {aws_type: cloudtrail}
+    setup:
+      - "Create an organisation trail (all regions, management events, optionally S3/Lambda data events) delivering to a central log-archive bucket."
+      - Enable log file validation and SSE-KMS on the trail.
+    key_fields: {}
+    event_types: [ConsoleLogin, AssumeRole, CreateAccessKey, PutBucketPolicy]
+    gotchas:
+      - See knowledge/aws.yaml for the curated gotchas.
+
+  - id: aws_guardduty
+    vendor: Amazon Web Services
+    product: Amazon GuardDuty
+    category: cloud
+    aliases: [guardduty, aws guardduty]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [schemaVersion, accountId, type, service], match: {type: ":"}, weight: 1.0}
+    transports: [wazuh_module_aws, s3_sqs]
+    recommended_transport: wazuh_module_aws
+    wazuh_native: The Wazuh AWS module reads GuardDuty findings from S3 (bucket type guardduty) with built-in rules.
+    defaults: {aws_type: guardduty}
+    setup:
+      - "Enable GuardDuty in every region (delegated administrator account for the organisation)."
+      - "GuardDuty > Settings > Findings export options: export to an S3 bucket with a KMS key; set the frequency to 15 minutes."
+    key_fields:
+      timestamp: [updatedAt, createdAt]
+      host: [accountId]
+      action: [type]
+      event_type: [type]
+      rule_name: [title]
+      vendor_severity: [severity]
+      cloud_account_id: [accountId]
+      cloud_region: [region]
+      message: [description, title]
+    event_types: ["UnauthorizedAccess:IAMUser/*", "Recon:EC2/*", "CryptoCurrency:EC2/*", "Trojan:EC2/*"]
+    gotchas:
+      - Severity is a number from 1 to 10 (low below 4, medium 4 to 6.9, high 7+); map numerically in review.
+      - Findings are updated in place; the same finding id reappears with a higher count.
+      - Export frequency defaults to 6 hours; set it to 15 minutes.
+
+  - id: aws_vpc_flow_logs
+    vendor: Amazon Web Services
+    product: VPC Flow Logs
+    category: cloud
+    aliases: [vpc flow logs, flow logs, aws flow logs]
+    formats: [text]
+    fingerprints:
+      - {raw: "^\\d+ \\d{12} eni-[0-9a-f]+ ", weight: 1.0}
+    transports: [wazuh_module_aws, s3_sqs]
+    recommended_transport: wazuh_module_aws
+    wazuh_native: The Wazuh AWS module reads VPC Flow Logs from S3 (bucket type vpcflow).
+    defaults: {aws_type: vpcflow}
+    setup:
+      - "Create flow logs on the VPCs (or Transit Gateway) to S3, with a custom format that includes pkt-srcaddr and flow-direction if you need them."
+      - Filter to REJECT traffic first if accepted traffic volume is too high.
+    key_fields: {}
+    event_types: [ACCEPT, REJECT]
+    gotchas:
+      - The default format is space-separated text; this agent cannot parse it directly, so use the Wazuh module or convert in Vector.
+      - Flow logs are aggregated in 1 or 10 minute windows; they are not real time.
+      - NAT hides the original source unless pkt-srcaddr is included.
+
+  - id: azure_activity
+    vendor: Microsoft
+    product: Azure Activity Log (control plane)
+    category: cloud
+    aliases: [azure activity, azure, azure control plane, arm]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [operationName, resourceId, category], any_keys: [callerIpAddress, identity], weight: 1.0}
+    transports: [azure_eventhub, wazuh_module_azure]
+    recommended_transport: azure_eventhub
+    wazuh_native: The Wazuh azure-logs module can query the AzureActivity table in Log Analytics.
+    setup:
+      - "Azure portal > Monitor > Activity log > Export Activity Logs (diagnostic settings) per subscription, or a management-group level policy: stream Administrative, Security, Policy and Alert categories to an Event Hub."
+    key_fields:
+      timestamp: [time]
+      host: [resourceId]
+      user_id: [identity.claims.name, caller]
+      src_ip: [callerIpAddress]
+      action: [operationName]
+      event_type: [category]
+      vendor_severity: [level]
+      cloud_account_id: [properties.subscriptionId]
+    status:
+      vendor_field_candidates: [resultType, resultSignature]
+    event_types: [Administrative, Security, Policy, ServiceHealth]
+    gotchas:
+      - Every operation logs Start, Accepted and Succeeded/Failed records; count Succeeded/Failed only.
+      - Diagnostic settings are per subscription; new subscriptions need them too (use Azure Policy).
+      - "Records arrive wrapped in {\"records\": [...]}; split before parsing."
+
+  - id: gcp_cloud_audit
+    vendor: Google Cloud
+    product: Cloud Audit Logs
+    category: cloud
+    aliases: [gcp, google cloud, gcp audit, cloud audit logs, stackdriver]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [protoPayload, logName, resource], weight: 1.0}
+    transports: [gcp_pubsub, wazuh_module_gcp]
+    recommended_transport: gcp_pubsub
+    wazuh_native: The Wazuh gcp-pubsub module ingests Cloud Logging via Pub/Sub with a built-in ruleset.
+    setup:
+      - "Create an aggregated log sink at the organisation (or folder) level with a filter on logName:\"cloudaudit.googleapis.com\" to a Pub/Sub topic."
+      - Enable Data Access audit logs selectively (they are off by default and high volume).
+    key_fields:
+      timestamp: [timestamp]
+      host: [resource.labels.project_id]
+      user_id: [protoPayload.authenticationInfo.principalEmail]
+      src_ip: [protoPayload.requestMetadata.callerIp]
+      action: [protoPayload.methodName]
+      event_type: [logName]
+      vendor_severity: [severity]
+      cloud_account_id: [resource.labels.project_id]
+    status:
+      rules:
+        - {when: {field: protoPayload.status.code, gte: 1}, status: failure}
+      default: success
+    event_types: [Admin Activity, Data Access, System Event, Policy Denied]
+    gotchas:
+      - protoPayload.status.code is non-zero on failure (7 = permission denied).
+      - Data Access logs are off by default except for BigQuery.
+      - An organisation sink needs include_children; a project sink misses new projects.
+
+  - id: microsoft_365_audit
+    vendor: Microsoft
+    product: Microsoft 365 unified audit log (Exchange, SharePoint, Teams, Entra)
+    category: saas
+    aliases: [office 365, o365, m365, microsoft 365, exchange online, sharepoint online, teams]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [CreationTime, Operation, Workload, RecordType], weight: 1.0}
+    transports: [wazuh_module_office365, api_poll]
+    recommended_transport: wazuh_module_office365
+    wazuh_native: The Wazuh office365 module pulls the Management Activity API with a built-in ruleset.
+    setup:
+      - "Confirm unified audit logging is on (Microsoft Purview > Audit, or Get-AdminAuditLogConfig)."
+      - Register an Entra app with Office 365 Management APIs ActivityFeed.Read and grant admin consent.
+    key_fields:
+      timestamp: [CreationTime]
+      host: [Workload]
+      user_id: [UserId]
+      src_ip: [ClientIP, ActorIpAddress]
+      action: [Operation]
+      event_type: [Workload, RecordType]
+      outcome_reason: [ResultStatus]
+    status:
+      vendor_field_candidates: [ResultStatus]
+    event_types: [UserLoggedIn, New-InboxRule, Set-Mailbox (forwarding), FileDownloaded, Add member to role.]
+    gotchas:
+      - CreationTime has no zone (it is UTC).
+      - New-InboxRule and Set-Mailbox forwarding are the core BEC signals; make sure Exchange admin audit is on.
+      - Events lag 30 minutes to 24 hours.
+
+  - id: github_audit
+    vendor: GitHub
+    product: GitHub Enterprise audit log
+    category: saas
+    aliases: [github, github enterprise, ghec, github audit]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [action, actor], any_keys: [_document_id, org, "@timestamp"], match: {action: "^[a-z_]+\\.[a-z_]+"}, weight: 0.9}
+    transports: [wazuh_module_github, s3_sqs, azure_eventhub]
+    recommended_transport: wazuh_module_github
+    wazuh_native: The Wazuh github module pulls the organisation audit log with a built-in ruleset.
+    setup:
+      - "For streaming (recommended at enterprise level): Enterprise settings > Audit log > Log streaming to S3, Azure Event Hubs or Splunk."
+      - For polling, create a token or GitHub App with read access to the organisation audit log.
+    key_fields:
+      timestamp: ["@timestamp", created_at]
+      host: [org, business]
+      user_id: [actor]
+      src_ip: [actor_ip]
+      action: [action]
+      target_name: [repo, user]
+    event_types: [repo.create, org.add_member, protected_branch.destroy, personal_access_token.create]
+    gotchas:
+      - actor_ip is only included if IP disclosure is enabled in enterprise settings.
+      - "@timestamp is epoch milliseconds."
+      - Git events (git.clone) are only available through streaming.
+
+  - id: gitlab_audit
+    vendor: GitLab
+    product: GitLab audit events
+    category: saas
+    aliases: [gitlab, gitlab audit]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [author_id, entity_type, target_type], weight: 1.0}
+    transports: [http_push, file_tail]
+    recommended_transport: http_push
+    wazuh_native: null
+    setup:
+      - "GitLab Ultimate: Group (or instance) > Secure > Audit events > Streams: add an HTTP destination https://{collector}:{port}/ with a verification token header."
+      - "Self-managed: tail /var/log/gitlab/gitlab-rails/audit_json.log instead (file_tail)."
+    key_fields:
+      timestamp: [created_at, time]
+      user_id: [author_name, author_id]
+      src_ip: [ip_address]
+      action: [event_name, custom_message]
+      target_name: [target_details, entity_path]
+    event_types: [user_access_token_created, project_feature_changed, member_created]
+    gotchas:
+      - Streaming needs GitLab Ultimate.
+      - audit_json.log on self-managed has a different shape from streamed events.
+      - Verification tokens are secrets; validate them at the proxy.
+
+  - id: slack_audit
+    vendor: Salesforce
+    product: Slack Enterprise Grid audit logs
+    category: saas
+    aliases: [slack, slack audit]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [action, actor, entity, context], weight: 1.0}
+    transports: [api_poll]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - Create a Slack app installed at the organisation level with the auditlogs:read scope (Enterprise Grid only).
+      - Poll the Audit Logs API with oldest= cursor.
+    key_fields:
+      timestamp: [date_create]
+      host: [context.location.domain]
+      user_id: [actor.user.email, actor.user.id]
+      src_ip: [context.ip_address]
+      action: [action]
+    event_types: [user_login, file_downloaded, app_installed, role_change_to_admin]
+    gotchas:
+      - Enterprise Grid only.
+      - date_create is epoch seconds.
+      - The org-level token is powerful; keep it in the secret store and limit to auditlogs:read.
+
+  - id: atlassian_cloud_audit
+    vendor: Atlassian
+    product: Atlassian Cloud (Jira, Confluence) organisation audit log
+    category: saas
+    aliases: [atlassian, jira, confluence]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [attributes.action, attributes.actor], weight: 0.9}
+    transports: [api_poll]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - "admin.atlassian.com > Settings > API keys: create an organisation API key (Atlassian Guard needed for the full audit log), stored in the secret store."
+      - Poll the organisation events endpoint with a cursor.
+    key_fields:
+      timestamp: [attributes.time]
+      user_id: [attributes.actor.email, attributes.actor.id]
+      src_ip: [attributes.location.ip]
+      action: [attributes.action]
+    event_types: [user_login, api_token_created, admin access changes]
+    gotchas:
+      - Organisation API keys expire; rotate before expiry.
+      - Product-level audit logs (Jira, Confluence) differ from the org log.
+      - Full history needs Atlassian Guard.
+
+  - id: salesforce_event_monitoring
+    vendor: Salesforce
+    product: Salesforce Event Monitoring / Setup Audit Trail
+    category: saas
+    aliases: [salesforce, sfdc, crm]
+    formats: [csv, json]
+    fingerprints:
+      - {format: [csv], raw: "\"EVENT_TYPE\"|\"USER_ID\"", weight: 0.8}
+    transports: [api_poll]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - "Create a connected app (OAuth client credentials or JWT) with the API and View Event Log Files permissions for a dedicated integration user."
+      - Poll EventLogFile records (daily or hourly) and download the CSV logs; or subscribe to Real-Time Event Monitoring streams.
+    key_fields: {}
+    event_types: [Login, Report Export, API, Setup Audit Trail]
+    gotchas:
+      - Event log files are CSV; convert to JSON in the poller before parser.vrl.
+      - Hourly files need Shield/Event Monitoring licensing; free tier gives daily login/logout only.
+      - Setup Audit Trail (admin changes) is a separate SOQL object.
+
+  - id: cloudflare_logpush
+    vendor: Cloudflare
+    product: Cloudflare (WAF / firewall events, HTTP requests, Zero Trust) via Logpush
+    category: firewall
+    curation: curated
+    knowledge_family: cloudflare
+    aliases: [cloudflare, cloudflare waf, logpush, cloudflare zero trust]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [RayID], any_keys: [ClientIP, Action, EdgeResponseStatus], weight: 1.0}
+    transports: [s3_sqs, http_push]
+    recommended_transport: s3_sqs
+    wazuh_native: null
+    setup:
+      - Create a Logpush job for firewall_events (and http_requests if needed) to an S3/R2 bucket or HTTPS endpoint.
+    key_fields: {}
+    event_types: [firewall_events, http_requests, gateway_dns, access_requests]
+    gotchas:
+      - See knowledge/cloudflare.yaml for the curated gotchas.
+
+  - id: kubernetes_audit
+    vendor: Kubernetes
+    product: Kubernetes API server audit log
+    category: cloud
+    curation: curated
+    knowledge_family: kubernetes
+    aliases: [kubernetes, k8s, eks, aks, gke, openshift audit]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [auditID, verb, stage], weight: 1.0}
+    transports: [file_tail, kubernetes_logs]
+    recommended_transport: file_tail
+    wazuh_native: null
+    setup:
+      - Enable an audit policy on the API server (or the managed control-plane logging option on EKS/AKS/GKE).
+    key_fields: {}
+    event_types: [create, delete, patch, exec]
+    gotchas:
+      - See knowledge/kubernetes.yaml for the curated gotchas.
+
+  - id: docker_engine
+    vendor: Docker
+    product: Docker Engine events
+    category: server
+    aliases: [docker, docker engine, containers]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [Type, Action, Actor], weight: 1.0}
+    transports: [wazuh_module_docker]
+    recommended_transport: wazuh_module_docker
+    wazuh_native: The Wazuh docker-listener wodle collects engine events with built-in rules.
+    setup:
+      - Install the Wazuh agent on Docker hosts and enable the docker-listener wodle.
+    key_fields:
+      timestamp: [time]
+      action: [Action]
+      event_type: [Type]
+      target_name: [Actor.Attributes.name]
+    event_types: [container start/stop/exec_create, image pull, network connect]
+    gotchas:
+      - exec_create on a production container is the 'someone got a shell' signal.
+      - The listener needs access to the Docker socket (root-equivalent).
+      - Orchestrated clusters should use the Kubernetes audit log instead.

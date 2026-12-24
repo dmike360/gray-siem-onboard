@@ -1,0 +1,153 @@
+# Source catalogue. The agent refuses any source not listed here.
+#
+# SourceEntry fields
+#   name                  unique id; becomes output/integrations/<name>/
+#   family                knowledge file to use: knowledge/<family>.yaml
+#   transport             documented transports, preferred first
+#   auth_method           how a live pull would authenticate (descriptive only;
+#                         NO credential material ever lives in this repo)
+#   emits                 event types the source produces
+#   fixtures              fixture files (relative to repo root); may be empty
+#   coverage_block        tags describing what visibility this source provides
+#   live_pull_authorised  whether a run-time, short-lived token may be used for a
+#                         live pull. Default false. Never a credential.
+#   parser_template       vector_vrl (default) | sigma
+#   notes                 free text for the reviewer
+#
+# Refusal rules (invariant 5), checked in this order
+#   1. name not in this file                             -> UnknownSource
+#   2. every coverage_block tag is already owned by a
+#      DIFFERENT source in the `coverage` block below    -> DuplicateCoverage
+#   3. fixtures empty AND live_pull_authorised false     -> NoFixtureNoAuth
+# Coverage is checked before data availability: a source that adds no
+# visibility is refused even if someone later captures a fixture for it.
+
+version: 1
+
+# What the SIEM already sees (or is being onboarded to see), and which source
+# owns that visibility. A new source whose tags are all owned elsewhere adds no
+# coverage and is refused.
+coverage:
+  edge_http_access:      { owner: cloudflare_waf,      status: onboarding }
+  waf_decisions:         { owner: cloudflare_waf,      status: onboarding }
+  aws_control_plane:     { owner: aws_cloudtrail,      status: onboarding }
+  aws_console_auth:      { owner: aws_cloudtrail,      status: onboarding }
+  k8s_api_audit:         { owner: kubernetes_audit,    status: onboarding }
+  app_auth_events:       { owner: gray_custom_service, status: onboarding }
+  app_business_events:   { owner: gray_custom_service, status: onboarding }
+  workforce_identity:    { owner: okta_system_log,     status: onboarding }
+  workforce_mfa:         { owner: okta_system_log,     status: onboarding }
+  payment_webhooks:      { owner: paystack_webhooks,   status: planned }
+  admin_portal_auth:     { owner: admin_portal,        status: onboarding }
+  admin_portal_privileged_actions: { owner: admin_portal, status: onboarding }
+  privileged_access_vault: { owner: cyberark_vault,     status: onboarding }
+
+sources:
+  - name: cloudflare_waf
+    family: cloudflare
+    catalog_id: cloudflare_logpush
+    transport: [logpush_s3, logpush_http]
+    auth_method: cloudflare_api_token_scoped_logpush
+    emits: [firewall_event]
+    fixtures: [fixtures/cloudflare_waf_sample.jsonl]
+    coverage_block: [edge_http_access, waf_decisions]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: Firewall events dataset (zone-scoped). HTTP requests dataset is a separate Logpush job.
+
+  - name: aws_cloudtrail
+    family: aws
+    catalog_id: aws_cloudtrail
+    transport: [s3_sqs, cloudwatch_logs]
+    auth_method: aws_iam_role_cross_account
+    emits: [AwsApiCall, AwsConsoleSignIn, AwsServiceEvent]
+    fixtures: [fixtures/aws_cloudtrail_sample.jsonl]
+    coverage_block: [aws_control_plane, aws_console_auth]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: Organisation trail, management events only. Data events are a separate cost decision.
+
+  - name: kubernetes_audit
+    family: kubernetes
+    catalog_id: kubernetes_audit
+    transport: [eks_cloudwatch_logs, audit_webhook, file_tail]
+    auth_method: cluster_audit_webhook_mtls
+    emits: [audit.k8s.io/v1.Event]
+    fixtures: [fixtures/kubernetes_sample.jsonl]
+    coverage_block: [k8s_api_audit]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: EKS control-plane audit logs. Stage ResponseComplete only.
+
+  - name: gray_custom_service
+    family: generic_jsonl
+    catalog_id: custom_json_application
+    transport: [vector_file_tail, http_push]
+    auth_method: none_local_agent
+    emits: [app_log]
+    fixtures: [fixtures/custom_service_sample.jsonl]
+    coverage_block: [app_auth_events, app_business_events]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: In-house wallet API. Non-standard field names (ts, lvl, uid, op, result). Expect unmapped.* fields.
+
+  - name: okta_system_log
+    family: identity_okta_entra
+    catalog_id: okta
+    transport: [okta_system_log_api, aws_eventbridge]
+    auth_method: okta_oauth_service_app
+    emits: [user.session.start, user.authentication.sso, user.account.lock, user.mfa.factor.deactivate, system.api_token.create]
+    fixtures: [fixtures/okta_sample.jsonl]
+    coverage_block: [workforce_identity, workforce_mfa]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: Workforce IdP. Poll System Log API with `since`/`after` cursor, or EventBridge log stream.
+
+  - name: paystack_webhooks
+    family: payment_providers
+    catalog_id: payment_webhooks
+    transport: [webhook_https]
+    auth_method: hmac_sha512_webhook_signature
+    emits: [charge.success, charge.failed, transfer.success, transfer.failed, charge.dispute.create]
+    fixtures: []
+    coverage_block: [payment_webhooks]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: No fixture captured yet and no live-pull authorisation. Agent must refuse (NoFixtureNoAuth) until a sanitised fixture is added.
+
+  - name: marketing_dashboard
+    family: generic_jsonl
+    transport: [vector_file_tail]
+    auth_method: none_local_agent
+    emits: [http_access]
+    fixtures: []
+    coverage_block: [edge_http_access]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: Marketing site access logs. Every request already traverses Cloudflare, so edge_http_access is owned by cloudflare_waf. Agent must refuse (DuplicateCoverage).
+
+  - name: admin_portal
+    family: web_app_security
+    catalog_id: web_application_admin_audit
+    transport: [vector_file_tail]
+    auth_method: none_local_agent
+    emits: [admin.login, admin.mfa.disable, admin.role.grant, admin.impersonate.start]
+    fixtures: [fixtures/admin_portal_sample.jsonl]
+    coverage_block: [admin_portal_auth, admin_portal_privileged_actions]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: Admin portal application security log (JSONL). Fixture is a PLACEHOLDER modelled on a typical admin audit log; replace with sanitised real events.
+
+  # Catalogue-backed source: `family` is a catalogue product id (knowledge/catalog/), so the
+  # knowledge is synthesised from the catalogue entry. No curated knowledge file needed.
+  - name: cyberark_vault
+    family: cyberark_pam_self_hosted
+    catalog_id: cyberark_pam_self_hosted
+    transport: [syslog_tls]
+    auth_method: syslog_tls_server_cert
+    emits: [vault_audit]
+    fixtures: [fixtures/cyberark_vault_sample.jsonl]
+    coverage_block: [privileged_access_vault]
+    live_pull_authorised: false
+    parser_template: vector_vrl
+    notes: CyberArk PAM Self-Hosted Vault audit via syslog (CEF). Fixture is a PLACEHOLDER modelled on the ArcSight CEF translator; replace with sanitised real events.

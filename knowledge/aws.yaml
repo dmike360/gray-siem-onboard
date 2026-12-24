@@ -1,0 +1,125 @@
+# Knowledge: AWS (CloudTrail primary; GuardDuty, VPC Flow Logs, ALB noted)
+
+family: aws
+display_name: AWS CloudTrail
+default_parser_template: vector_vrl
+
+transport_options:
+  - name: s3_sqs
+    description: Organisation trail writes gzipped JSON (Records[] array) to the log-archive S3 bucket; S3 event notifications feed an SQS queue the SIEM consumes.
+    preferred: true
+  - name: cloudwatch_logs
+    description: Trail delivers to a CloudWatch Logs group; subscription filter to Kinesis Firehose -> SIEM. Higher cost, lower latency.
+    preferred: false
+  - name: eventbridge
+    description: Management events via EventBridge rules. Only for low-latency alerting on a few event names; not a complete feed.
+    preferred: false
+
+auth_methods:
+  - name: aws_iam_role_cross_account
+    description: SIEM ingestion role in the security account assumes a read-only role in log-archive via STS (short-lived session credentials, 1h). No access keys.
+    durable_credential_in_siem: false
+    human_steps:
+      - Platform-cloud creates role gray-siem-cloudtrail-reader in the log-archive account with s3:GetObject on the trail prefix, sqs:ReceiveMessage/DeleteMessage on the notification queue, and kms:Decrypt on the trail KMS key.
+      - Add a trust policy allowing only the SIEM ingestion role ARN, with an ExternalId condition.
+      - Configure S3 event notifications (s3:ObjectCreated:*) on the AWSLogs/ prefix to the SQS queue.
+      - Security reviews the role policy (least privilege) before the SIEM side is enabled.
+
+expected_event_types:
+  - AwsApiCall
+  - AwsConsoleSignIn
+  - AwsServiceEvent
+  - GuardDutyFinding
+  - VpcFlowLogRecord
+  - AlbAccessLog
+
+sample_schema:
+  eventTime: { type: string, description: "ISO-8601 UTC, second precision" }
+  eventSource: { type: string, description: "Service endpoint, e.g. iam.amazonaws.com" }
+  eventName: { type: string }
+  eventType: { type: string }
+  eventID: { type: string }
+  awsRegion: { type: string }
+  sourceIPAddress: { type: string, description: "IP, or an AWS service name when called by a service" }
+  userAgent: { type: string }
+  userIdentity: { type: object, description: "type, arn, userName, accountId, sessionContext" }
+  errorCode: { type: string }
+  errorMessage: { type: string }
+  responseElements: { type: object }
+  additionalEventData: { type: object }
+  recipientAccountId: { type: string }
+  readOnly: { type: boolean }
+
+field_hints:
+  timestamp: [eventTime]
+  host: [eventSource]
+  src_ip: [sourceIPAddress]
+  user_id: [userIdentity.arn, userIdentity.principalId]
+  user_name: [userIdentity.userName, userIdentity.sessionContext.sessionIssuer.userName]
+  user_type: [userIdentity.type]
+  action: [eventName]
+  user_agent: [userAgent]
+  event_type: [eventType]
+  request_id: [eventID]
+  outcome_reason: [errorCode, errorMessage]
+  cloud_account_id: [recipientAccountId, userIdentity.accountId]
+  cloud_region: [awsRegion]
+  vendor_severity: [eventName]
+
+status_rules:
+  # Ordered; first matching rule wins.
+  rules:
+    - when: { field: responseElements.ConsoleLogin, equals: Failure }
+      status: failure
+    - when: { field: errorCode, equals: AccessDenied }
+      status: denied
+    - when: { field: errorCode, exists: true }
+      status: failure
+  default: success
+
+message_template: "{eventName} on {eventSource} by {userIdentity.arn} from {sourceIPAddress}"
+
+known_gotchas:
+  - S3 objects contain a Records[] array, not NDJSON. The ingestion side must explode Records before the parser sees single events.
+  - Console sign-in failures have NO errorCode; the outcome is in responseElements.ConsoleLogin = "Failure". Status derivation must check it first.
+  - sourceIPAddress is an AWS service name (e.g. "cloudformation.amazonaws.com") for service-initiated calls; it is not an IP and must not be typed as one downstream.
+  - Root user events have userIdentity.type = "Root" and no userName; never assume userName exists.
+  - Delivery latency is ~5-15 minutes; silence windows under 30 minutes will false-alarm.
+  - Global-service events (IAM, STS, CloudFront) are logged in us-east-1 regardless of where the caller is.
+
+recommended_starter_detections:
+  - id: aws_cloudtrail_tampering
+    title: CloudTrail logging stopped, deleted or modified
+    description: An API call disabled or altered CloudTrail. This is a classic defence-evasion step and must page.
+    level: critical
+    tags: [attack.defense_evasion, attack.t1562.008]
+    detection:
+      selection:
+        action: [StopLogging, DeleteTrail, UpdateTrail, PutEventSelectors]
+      condition: selection
+    falsepositives: [Approved trail reconfiguration by platform-cloud under a change ticket]
+  - id: aws_root_account_usage
+    title: AWS root account used
+    description: Any action by the root user. Root should be break-glass only, with hardware MFA, and never used day-to-day.
+    level: high
+    tags: [attack.privilege_escalation, attack.t1078.004]
+    detection:
+      selection:
+        user_type: Root
+      condition: selection
+    falsepositives: [Documented break-glass exercises]
+  - id: aws_console_login_failure
+    title: AWS console sign-in failure
+    description: A console sign-in failed. Single failures are noise; repeated failures across users from one IP indicate password spraying.
+    level: low
+    tags: [attack.credential_access, attack.t1110]
+    detection:
+      selection:
+        action: ConsoleLogin
+        status: failure
+      condition: selection
+    falsepositives: [Mistyped passwords]
+
+health_defaults:
+  expected_events_per_min: 60
+  silence_window_min: 30

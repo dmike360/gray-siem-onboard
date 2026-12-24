@@ -1,0 +1,129 @@
+# Knowledge: workforce identity (Okta System Log primary; Entra ID sign-in/audit noted)
+
+family: identity_okta_entra
+display_name: Identity - Okta / Entra ID
+default_parser_template: vector_vrl
+
+transport_options:
+  - name: okta_system_log_api
+    description: Poll GET /api/v1/logs with the `after` cursor from the Link header (not `since` alone), 1000 events/page. Polling interval 60s.
+    preferred: true
+  - name: aws_eventbridge
+    description: Okta Log Streaming to an AWS EventBridge partner event source, then to the SIEM via the AWS pipeline. Near-real-time, no polling.
+    preferred: false
+  - name: entra_diagnostic_settings_eventhub
+    description: Entra ID SignInLogs/AuditLogs via diagnostic settings to Event Hub. Used for the Entra variant of this family.
+    preferred: false
+
+auth_methods:
+  - name: okta_oauth_service_app
+    description: OAuth 2.0 service app using private_key_jwt client credentials, scope okta.logs.read only. Access tokens are short-lived (1h); the private key is held by the collector's secret store, never by this agent or repo.
+    durable_credential_in_siem: false
+    human_steps:
+      - IT-identity creates an API Services app integration in Okta with client auth = public/private key and grants scope okta.logs.read only.
+      - Assign the app the Read-Only Administrator role (required for System Log access) and nothing broader.
+      - Platform generates the key pair inside the collector's secret store and uploads only the public JWK to Okta.
+      - Security confirms the app's admin role and scope in Okta before ingestion is enabled.
+  - name: entra_eventhub_managed_identity
+    description: Collector reads Event Hub with an Azure managed identity (Azure Event Hubs Data Receiver role). No client secret.
+    durable_credential_in_siem: false
+    human_steps:
+      - IT-identity enables diagnostic settings for SignInLogs and AuditLogs to an Event Hub namespace.
+      - Assign the collector's managed identity the Event Hubs Data Receiver role on that hub only.
+
+expected_event_types:
+  - user.session.start
+  - user.authentication.sso
+  - user.authentication.auth_via_mfa
+  - user.account.lock
+  - user.mfa.factor.deactivate
+  - system.api_token.create
+  - policy.evaluate_sign_on
+
+sample_schema:
+  uuid: { type: string }
+  published: { type: string, description: "ISO-8601 with milliseconds, UTC" }
+  eventType: { type: string }
+  severity: { type: string, description: "DEBUG, INFO, WARN, ERROR" }
+  displayMessage: { type: string }
+  actor: { type: object, description: "id, type, alternateId (login), displayName" }
+  client: { type: object, description: "ipAddress, userAgent.rawUserAgent, geographicalContext" }
+  outcome: { type: object, description: "result (SUCCESS/FAILURE/DENY/SKIPPED/ALLOW/CHALLENGE/UNKNOWN), reason" }
+  target: { type: array, description: "list of {id, type, alternateId, displayName}" }
+  debugContext: { type: object }
+  authenticationContext: { type: object }
+
+field_hints:
+  timestamp: [published]
+  # Okta events carry no host. Use env_catalog static_fields.host (org domain).
+  host: [static:host]
+  message: [displayMessage]
+  src_ip: [client.ipAddress]
+  user_id: [actor.alternateId, actor.id]
+  user_name: [actor.displayName]
+  user_type: [actor.type]
+  action: [eventType]
+  event_type: [eventType]
+  user_agent: [client.userAgent.rawUserAgent]
+  request_id: [uuid]
+  outcome_reason: [outcome.reason]
+  target_name: [target.0.alternateId, target.0.displayName]
+  vendor_severity: [severity]
+
+status_rules:
+  vendor_field: outcome.result
+  map:
+    SUCCESS: success
+    ALLOW: success
+    FAILURE: failure
+    DENY: denied
+    CHALLENGE: unknown
+    SKIPPED: unknown
+    UNKNOWN: unknown
+  default: unknown
+
+message_template: null   # displayMessage is always present
+
+known_gotchas:
+  - "Polling with `since` alone drops or duplicates events at page boundaries; always follow the `after` cursor from the Link header and persist it."
+  - Okta rate-limits /api/v1/logs per org; a second poller (e.g. a vendor tool) shares the bucket and can starve the SIEM feed. Check for 429s before declaring silence.
+  - severity is coarse; most security-relevant events (MFA deactivation, API token creation) are INFO or WARN. Detections must key on eventType, not severity.
+  - target is an array of mixed types (User, AppInstance, Token); target[0] is not always the user.
+  - client.ipAddress can be null for system-initiated events (e.g. lifecycle automation).
+  - Entra sign-in logs arrive with up to 2h delay for some event classes; do not reuse Okta silence windows for Entra.
+
+recommended_starter_detections:
+  - id: okta_mfa_factor_deactivated
+    title: Okta MFA factor deactivated
+    description: An MFA factor was removed from a user. Attackers remove factors after account takeover to enrol their own.
+    level: high
+    tags: [attack.persistence, attack.t1556.006]
+    detection:
+      selection:
+        action: user.mfa.factor.deactivate
+      condition: selection
+    falsepositives: [Helpdesk factor reset after a verified phone replacement]
+  - id: okta_account_locked
+    title: Okta account locked out
+    description: A user account was locked after repeated failed authentications. Multiple lockouts in a short window indicate password spraying.
+    level: medium
+    tags: [attack.credential_access, attack.t1110.003]
+    detection:
+      selection:
+        action: user.account.lock
+      condition: selection
+    falsepositives: [Users with stale passwords on mobile devices]
+  - id: okta_api_token_created
+    title: Okta admin API token created
+    description: An Okta API token was created. Tokens inherit the creator's admin rights and do not expire on use; they are a high-value persistence mechanism.
+    level: high
+    tags: [attack.persistence, attack.t1098.001]
+    detection:
+      selection:
+        action: system.api_token.create
+      condition: selection
+    falsepositives: [Approved integrations created by IT-identity under a change ticket]
+
+health_defaults:
+  expected_events_per_min: 40
+  silence_window_min: 30

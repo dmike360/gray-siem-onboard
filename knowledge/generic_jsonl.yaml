@@ -1,0 +1,109 @@
+# Knowledge: generic JSONL (custom Gray services) - also the DEGRADED
+# fallback for any family without its own knowledge file. Discovery marks
+# degraded_discovery: true when it falls back here for a non-generic family.
+
+family: generic_jsonl
+display_name: Generic JSON Lines (custom services)
+default_parser_template: vector_vrl
+
+transport_options:
+  - name: vector_file_tail
+    description: Vector agent on the host tails the service's JSONL file(s) and forwards to the SIEM aggregator.
+    preferred: true
+  - name: http_push
+    description: Service (or its sidecar) POSTs NDJSON to a Vector http_server source.
+    preferred: false
+  - name: kubernetes_logs
+    description: For containerised services, Vector kubernetes_logs source reads container stdout; JSON is in the `message` field and must be parsed first.
+    preferred: false
+
+auth_methods:
+  - name: none_local_agent
+    description: Local file tail needs no credential. The Vector agent authenticates to the aggregator with its node identity (mTLS), provisioned by platform.
+    durable_credential_in_siem: false
+    human_steps:
+      - Service owner confirms the log path, rotation scheme and that logs contain no secrets or full card/account numbers (PII review).
+      - Platform adds the path to the Vector agent config on the service's hosts (or the service's namespace for kubernetes_logs).
+      - Service owner confirms the field names for time, level, user and outcome so the mapping can be reviewed.
+  - name: http_push_bearer_short_lived
+    description: For http_push, the sender uses a short-lived token from the internal token service (TTL <= 1h). Never a static shared secret.
+    durable_credential_in_siem: false
+    human_steps:
+      - Platform registers the service as a log producer in the internal token service.
+      - Service owner configures the sender to fetch a token at startup and refresh before expiry.
+
+expected_event_types:
+  - app_log
+
+sample_schema: {}
+
+# Generic aliasing. Mapping uses the first candidate present in the sample events.
+field_hints:
+  timestamp: ["@timestamp", timestamp, time, ts, datetime, event_time]
+  host: [host, hostname, node, server, instance]
+  message: [message, msg, log, text, description]
+  src_ip: [src_ip, client_ip, client_addr, remote_addr, ip, source_ip]
+  user_id: [user_id, uid, user, userId, principal, actor]
+  user_name: [user_name, username, login]
+  action: [action, op, operation, event, event_name]
+  status: [status, result, outcome]
+  event_type: [event_type, type, category]
+  request_id: [request_id, req_id, trace_id, correlation_id]
+  user_agent: [user_agent, ua, http_user_agent]
+  http_method: [method, http_method]
+  http_status: [status_code, http_status, response_code]
+  url_path: [path, url, uri]
+  target_name: [target, target_user, target_role, resource]
+  vendor_severity: [severity, level, lvl, log_level]
+
+status_rules:
+  vendor_field_candidates: [status, result, outcome]
+  map:
+    ok: success
+    success: success
+    succeeded: success
+    pass: success
+    fail: failure
+    failed: failure
+    failure: failure
+    error: failure
+    denied: denied
+    forbidden: denied
+    unauthorized: denied
+  default: unknown
+
+message_template: null   # use the message alias; else "<action> <status>"
+
+known_gotchas:
+  - Timestamps arrive as ISO strings, epoch seconds or epoch milliseconds depending on the language/logger. Epoch values > 10^11 are milliseconds; the parser must detect magnitude, not assume.
+  - Level names are inconsistent across loggers (ERR, ERROR, error, crit, notice). Unknown levels must hit the default severity and be listed for review, not coerced silently.
+  - Containerised services double-wrap JSON (runtime envelope with the app JSON in `log`/`message`). Parse the inner payload before mapping.
+  - Business fields (amounts, account refs) frequently contain PII or financial data. They pass through under unmapped.* and MUST be reviewed for masking before the PR is approved.
+  - Services rarely log a host; without one, events are attributed to the collector. Prefer the node field or inject host at the agent.
+
+recommended_starter_detections:
+  - id: generic_auth_failure
+    title: Application authentication failure
+    description: A login/authentication operation in a custom service failed. Baseline before tuning; bursts from one src_ip indicate credential stuffing.
+    level: low
+    tags: [attack.credential_access, attack.t1110]
+    detection:
+      selection:
+        action: [login, authenticate, auth, signin]
+        status: [failure, denied]
+      condition: selection
+    falsepositives: [Users mistyping credentials]
+  - id: generic_privilege_grant
+    title: Application role or privilege granted
+    description: A custom service granted a role or elevated privilege. Privilege changes inside the application are invisible to IdP logs and must be reviewed.
+    level: medium
+    tags: [attack.privilege_escalation, attack.t1098]
+    detection:
+      selection:
+        action: [role_grant, grant_role, add_admin, permission_grant]
+      condition: selection
+    falsepositives: [Onboarding of new staff via the admin console]
+
+health_defaults:
+  expected_events_per_min: 30
+  silence_window_min: 15

@@ -1,0 +1,666 @@
+# Catalogue: firewalls, network devices, web/edge security, IDS and DNS.
+#
+# Entries are DRAFT knowledge unless `curation: curated` (backed by a reviewed
+# knowledge/<family>.yaml). Setup steps reflect the products' documented
+# mechanisms, but menus and CLI syntax change between versions: the integration guide
+# tells the source admin to confirm each step against the vendor docs for their version.
+# Promote an entry to a curated knowledge file once it has been onboarded and reviewed.
+
+version: 1
+
+products:
+  - id: fortinet_fortigate
+    vendor: Fortinet
+    product: FortiGate (FortiOS)
+    category: firewall
+    aliases: [fortigate, fortios, fortinet, fortinet firewall, fgt]
+    formats: [syslog_kv, kv, syslog_cef, cef]
+    fingerprints:
+      - {format: [syslog_kv, kv], keys: [devname, logid], weight: 1.0}
+      - {format: [syslog_cef, cef], vendor: "^fortinet", product: "forti", weight: 1.0}
+    transports: [syslog_tls, syslog_udp, wazuh_remote_syslog]
+    recommended_transport: syslog_tls
+    wazuh_native: "Wazuh's ruleset ships FortiGate decoders and rules for the default key=value format via remote syslog (check with wazuh-logtest)."
+    setup:
+      - "On the FortiGate CLI: config log syslogd setting, set status enable, set server {collector}, set port {port}, set mode reliable (TCP) or udp, set format default, end."
+      - "For TLS: in the same section set enc-algorithm high and import the internal CA under System > Certificates."
+      - Under Log & Report > Log Settings, enable logging of traffic you need (at least denied traffic, admin events, VPN and security profiles); forwarding everything at debug level is rarely needed.
+      - On FortiOS with VDOMs, configure syslog per VDOM or globally, and confirm which VDOM's logs you get.
+    key_fields:
+      timestamp: [eventtime, syslog.timestamp]
+      host: [devname, syslog.hostname]
+      src_ip: [srcip, remip]
+      dst_ip: [dstip]
+      src_port: [srcport]
+      dst_port: [dstport]
+      user_id: [user, srcuser]
+      action: [action, logdesc]
+      event_type: [subtype, type]
+      rule_id: [policyid]
+      rule_name: [policyname]
+      vendor_severity: [level]
+      message: [msg, logdesc]
+    status:
+      vendor_field_candidates: [status, action]
+    event_types: [traffic, utm, event (system, user, vpn)]
+    gotchas:
+      - "eventtime is in nanoseconds on recent FortiOS and seconds on older releases; the parser detects both, but check the year in the normalised output."
+      - "'set mode reliable' uses RFC 6587 framing. If Vector sees one giant line, switch the FortiGate to udp or legacy-reliable for testing, then fix framing."
+      - Traffic logs dominate volume. Forward denied traffic and security events first; add allowed traffic only with a volume budget.
+
+  - id: palo_alto_ngfw
+    vendor: Palo Alto Networks
+    product: PAN-OS Next-Generation Firewall / Panorama
+    category: firewall
+    aliases: [palo alto, paloalto, pan-os, panos, panorama, pan]
+    formats: [syslog, syslog_cef, cef, syslog_leef, leef, syslog_kv]
+    fingerprints:
+      - {format: [syslog, csv, text], raw: ",(TRAFFIC|THREAT|SYSTEM|CONFIG|GLOBALPROTECT|USERID|AUTHENTICATION|HIP-MATCH|DECRYPTION),", weight: 0.9}
+      - {format: [syslog_cef, cef, syslog_leef, leef], vendor: "palo ?alto", weight: 1.0}
+    transports: [syslog_tls, syslog_tcp, wazuh_remote_syslog]
+    recommended_transport: syslog_tls
+    wazuh_native: "Wazuh's ruleset includes Palo Alto decoders for the default CSV syslog format in recent versions (confirm with wazuh-logtest)."
+    setup:
+      - "Device > Server Profiles > Syslog: add {collector}, transport SSL (or TCP), port {port}, format IETF (RFC 5424)."
+      - "On the same profile, Custom Log Format: set a CEF or key=value format for TRAFFIC, THREAT, SYSTEM, CONFIG, AUTHENTICATION and GLOBALPROTECT so fields arrive named. Palo Alto publishes CEF format strings per log type."
+      - "Objects > Log Forwarding: create a profile that sends TRAFFIC and THREAT to the syslog profile, and attach it to the security rules."
+      - "Device > Log Settings: forward System, Configuration, User-ID and GlobalProtect logs to the same syslog profile. Commit."
+      - With Panorama, forward from Panorama (or from Log Collectors) instead of every firewall, and say which in the PR.
+    key_fields:
+      host: [dvchost, DeviceName, syslog.hostname]
+      src_ip: [src]
+      dst_ip: [dst]
+      user_id: [suser, usrName]
+      action: [act, action]
+      rule_name: [cs1, "Rule"]
+      event_type: [cat, deviceEventClassId]
+    event_types: [TRAFFIC, THREAT, SYSTEM, CONFIG, AUTHENTICATION, GLOBALPROTECT, USERID]
+    gotchas:
+      - The default format is positional CSV. This agent parses named formats (CEF, LEEF, key=value); set a custom log format or use Wazuh's native decoders for the CSV.
+      - Columns get added between PAN-OS releases. Re-validate after every major upgrade.
+      - Allowed TRAFFIC logs at session end are the bulk of volume; forward THREAT and denied TRAFFIC first.
+
+  - id: cisco_asa
+    vendor: Cisco
+    product: Adaptive Security Appliance (ASA)
+    category: firewall
+    aliases: [asa, cisco asa, cisco firewall]
+    formats: [syslog]
+    fingerprints:
+      - {raw: "%ASA-\\d-\\d{6}", weight: 1.0}
+    transports: [wazuh_remote_syslog, syslog_tcp, syslog_udp]
+    recommended_transport: wazuh_remote_syslog
+    wazuh_native: Wazuh ships Cisco ASA decoders and rules (%ASA- message ids) for remote syslog.
+    setup:
+      - "logging enable"
+      - "logging timestamp, plus logging device-id hostname so events name the firewall."
+      - "logging host <interface> {collector} (UDP 514 default) or logging host <interface> {collector} tcp/{port}"
+      - "logging trap informational (level 6). Raise to notifications (5) if volume is too high, but you will lose connection teardown events."
+      - "If TCP syslog is used, consider logging permit-hostdown: by default the ASA blocks new connections when the TCP syslog server is unreachable."
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: ["%ASA-6-302013 (connection built)", "%ASA-4-106023 (denied by ACL)", "%ASA-6-605005 (admin login)", "%ASA-5-111008 (config command)"]
+    gotchas:
+      - "With TCP syslog, the ASA stops passing new traffic if it cannot reach the syslog server unless 'logging permit-hostdown' is set. Agree this with the network team first."
+      - "Messages are free text keyed by message id; field extraction is per id. Wazuh's native decoders cover the common ids, the normalised path only gets header fields."
+      - Level 6 logs every connection; size the collector for it.
+
+  - id: cisco_ftd
+    vendor: Cisco
+    product: Secure Firewall Threat Defense (FTD) / FMC
+    category: firewall
+    aliases: [ftd, firepower, cisco firepower, fmc, secure firewall]
+    formats: [syslog]
+    fingerprints:
+      - {raw: "%FTD-\\d-\\d{6}", weight: 1.0}
+    transports: [wazuh_remote_syslog, syslog_tcp]
+    recommended_transport: wazuh_remote_syslog
+    wazuh_native: FTD messages follow ASA message ids; Wazuh's ASA decoders cover many of them. Check with wazuh-logtest.
+    setup:
+      - "In FMC: Devices > Platform Settings > Syslog: add a syslog server {collector} on the management or data interface, protocol TCP/UDP, port {port}."
+      - Enable logging, set the logging level (informational) and the facility, and deploy.
+      - For intrusion and connection events, configure syslog alerting in the access control policy (Logging > Send using specific syslog alert) as those are not covered by platform settings alone.
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: ["%FTD-1-430001 (intrusion event)", "%FTD-1-430002 (connection event)", "%FTD-6-113004 (AAA success)"]
+    gotchas:
+      - Connection and intrusion events come from the access control policy logging settings, not platform syslog; configure both.
+      - Events are key-value-ish text after the message id; field names vary by event type.
+      - FMC-managed and FDM-managed devices configure syslog in different places.
+
+  - id: cisco_ios
+    vendor: Cisco
+    product: IOS / IOS-XE / NX-OS routers and switches
+    category: network
+    aliases: [cisco ios, ios-xe, nx-os, cisco switch, cisco router, catalyst, nexus]
+    formats: [syslog]
+    fingerprints:
+      - {raw: "%(SEC_LOGIN|SYS|LINK|LINEPROTO|SEC|AAA|PARSER|SSH)-\\d-[A-Z_]+:", weight: 1.0}
+    transports: [wazuh_remote_syslog, syslog_udp]
+    recommended_transport: wazuh_remote_syslog
+    wazuh_native: Wazuh ships Cisco IOS decoders for the standard %FACILITY-SEVERITY-MNEMONIC format.
+    setup:
+      - "service timestamps log datetime msec localtime show-timezone (or set the clock to UTC)."
+      - "logging host {collector} (add transport tcp port {port} if TCP is wanted)."
+      - "logging trap informational, and logging source-interface <mgmt-interface> so events come from a stable IP."
+      - "login on-failure log and login on-success log, plus archive / log config / logging enable, to record logins and config commands."
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: ["%SEC_LOGIN-4-LOGIN_FAILED", "%SEC_LOGIN-5-LOGIN_SUCCESS", "%SYS-5-CONFIG_I", "%PARSER-5-CFGLOG_LOGGEDCMD"]
+    gotchas:
+      - Without 'archive log config', you see that the config changed (SYS-5-CONFIG_I) but not which commands were run.
+      - Device clocks drift; configure NTP or event times will be wrong.
+      - Logins via TACACS+ are also in the TACACS server logs; decide which is the source of truth.
+
+  - id: checkpoint_firewall
+    vendor: Check Point
+    product: Quantum Security Gateway / Management (Log Exporter)
+    category: firewall
+    aliases: [check point, checkpoint, quantum, smartcenter, cp]
+    formats: [syslog_cef, cef, syslog_leef, leef, syslog_kv, syslog_json]
+    fingerprints:
+      - {format: [syslog_cef, cef, syslog_leef, leef], vendor: "check ?point", weight: 1.0}
+      - {format: [syslog_kv, kv], keys: [product, loguid], weight: 0.8}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "On the Management Server (or Log Server), use Log Exporter: cp_log_export add name gray target-server {collector} target-port {port} protocol tcp format cef (or leef/json)."
+      - "For TLS, add the --ca-cert / client certificate options of cp_log_export and import the internal CA."
+      - "cp_log_export restart name gray, then cp_log_export show to confirm it is running."
+      - Choose which blades are exported (firewall, threat prevention, audit) with the filter options; audit logs record admin changes.
+    key_fields:
+      host: [origin, dvchost, syslog.hostname]
+      src_ip: [src]
+      dst_ip: [dst]
+      user_id: [suser, administrator, user]
+      action: [act, action]
+      rule_name: [rule_name, cs2]
+    event_types: [Firewall, Threat Prevention, SmartConsole audit]
+    gotchas:
+      - Log Exporter reads from the log server, so export lags behind the gateway by the log-forwarding delay.
+      - Field names depend on the chosen format; validate with samples from the exact format you configured.
+      - Audit logs (admin changes) are a separate log type; make sure they are exported, not only traffic.
+
+  - id: pfsense
+    vendor: Netgate
+    product: pfSense
+    category: firewall
+    aliases: [pfsense, netgate]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^filterlog$", weight: 0.9}
+    transports: [wazuh_remote_syslog, syslog_udp]
+    recommended_transport: wazuh_remote_syslog
+    wazuh_native: Wazuh ships pfSense filterlog decoders and rules.
+    setup:
+      - "Status > System Logs > Settings: enable Remote Logging, add {collector}:{port}, choose IPv4, and select Firewall Events plus System Events."
+      - Set the Log Message Format to syslog (RFC 5424, with RFC 3339 timestamps) where available.
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: [filterlog (firewall rule matches), sshd, php-fpm (webConfigurator logins)]
+    gotchas:
+      - filterlog lines are positional CSV whose columns depend on IP version and protocol. Use Wazuh's native decoder rather than the normalised path.
+      - Only rules with logging enabled produce filterlog entries.
+      - WebGUI login failures come from php-fpm/webConfigurator, not filterlog.
+
+  - id: opnsense
+    vendor: Deciso
+    product: OPNsense
+    category: firewall
+    aliases: [opnsense]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^filterlog$", weight: 0.7}
+    transports: [wazuh_remote_syslog, syslog_tls]
+    recommended_transport: syslog_tls
+    wazuh_native: The filterlog format is close to pfSense's; Wazuh's pf decoders may need adjusting. Check with wazuh-logtest.
+    setup:
+      - "System > Settings > Logging / targets: add a destination, transport TLS4 (or TCP4/UDP4), host {collector}, port {port}, RFC 5424."
+      - Select applications (filter, audit, lighttpd/configd) and levels to forward; apply.
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: [filterlog, audit, configd]
+    gotchas:
+      - Same positional filterlog format as pfSense; prefer native decoding or plan custom parsing.
+      - TLS targets need the CA imported under System > Trust.
+      - The audit application records GUI logins and config changes; include it.
+
+  - id: sophos_firewall
+    vendor: Sophos
+    product: Sophos Firewall (SFOS / XG)
+    category: firewall
+    aliases: [sophos xg, sfos, sophos firewall, xgs]
+    formats: [syslog_kv, kv]
+    fingerprints:
+      - {format: [syslog_kv, kv], any_keys: [log_type, log_component], keys: [log_id], weight: 0.9}
+    transports: [syslog_tls, syslog_udp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "System services > Log settings > Add (syslog server): name gray, IP {collector}, port {port}, secure log transmission (TLS) enabled, facility DAEMON, severity Information, format Device standard."
+      - Tick the log types to send (firewall, IPS, ATP, authentication, admin events, system events) in the log settings table and apply.
+    key_fields:
+      timestamp: [timestamp, syslog.timestamp]
+      host: [device_name, device, syslog.hostname]
+      src_ip: [src_ip]
+      dst_ip: [dst_ip]
+      user_id: [user_name, user]
+      action: [log_subtype, status, message]
+      event_type: [log_type, log_component]
+      rule_id: [fw_rule_id]
+      vendor_severity: [severity, priority]
+      message: [message]
+    status:
+      vendor_field_candidates: [status, log_subtype]
+    event_types: [Firewall, IPS, ATP, Authentication, Admin, System]
+    gotchas:
+      - SFOS 19.5+ changed field names (e.g. device_name, timestamp); samples from older releases map differently.
+      - Firewall allow logs are only produced for rules with logging enabled.
+      - Admin events (log_type Event, component Admin) are the change-audit trail; make sure they are ticked.
+
+  - id: sonicwall
+    vendor: SonicWall
+    product: SonicOS firewalls
+    category: firewall
+    aliases: [sonicwall, sonicos]
+    formats: [syslog_kv, kv]
+    fingerprints:
+      - {format: [syslog_kv, kv], keys: [sn, fw], any_keys: [m, c], weight: 0.9}
+      - {format: [syslog_kv, kv], match: {id: "^firewall$"}, weight: 0.8}
+    transports: [wazuh_remote_syslog, syslog_udp]
+    recommended_transport: wazuh_remote_syslog
+    wazuh_native: Wazuh ships SonicWall decoders for the default syslog format.
+    setup:
+      - "Device > Log > Syslog: add a syslog server {collector}, port {port}; syslog format Default (or Enhanced Syslog for more fields)."
+      - Set the syslog server's event profile, and Device > Log > Settings to the categories and priority you need.
+      - Enable 'Display UTC in logs' (or set NTP) so timestamps are consistent.
+    key_fields:
+      timestamp: [time, syslog.timestamp]
+      host: [fw, sn, syslog.hostname]
+      src_ip: [src]
+      dst_ip: [dst]
+      user_id: [usr, user]
+      action: [msg, fw_action]
+      event_type: [c, m]
+      vendor_severity: [pri]
+      message: [msg]
+    event_types: [Connection, Authentication, VPN, Security Services]
+    gotchas:
+      - src and dst carry ip:port:interface in one value (e.g. 198.51.100.7:443:X1); src_ip then needs splitting before IP detections work.
+      - The 'm' message id is the stable key for event types, msg is free text.
+      - Enhanced Syslog adds fields but changes field order; re-validate after switching.
+
+  - id: juniper_srx
+    vendor: Juniper Networks
+    product: SRX firewalls / Junos devices
+    category: firewall
+    aliases: [juniper, srx, junos]
+    formats: [syslog]
+    fingerprints:
+      - {raw: "RT_FLOW|RT_IDP|RT_SCREEN|RT_UTM|UI_LOGIN_EVENT|UI_COMMIT|UI_AUTH_EVENT|SSHD_LOGIN_FAILED", weight: 1.0}
+    transports: [wazuh_remote_syslog, syslog_udp, syslog_tcp]
+    recommended_transport: wazuh_remote_syslog
+    wazuh_native: Wazuh ships Junos decoders for common message tags.
+    setup:
+      - "set system syslog host {collector} any info and set system syslog host {collector} structured-data (RFC 5424 with named fields)."
+      - "For security (session) logs in stream mode: set security log mode stream, set security log format sd-syslog, set security log stream gray host {collector} port {port}."
+      - "Log policy hits: add then log session-init/session-close to the security policies you need. Commit."
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.msgid, syslog.appname]
+    event_types: [RT_FLOW_SESSION_CREATE, RT_FLOW_SESSION_DENY, RT_IDP_ATTACK_LOG_EVENT, UI_LOGIN_EVENT, UI_COMMIT]
+    gotchas:
+      - Structured-data fields arrive in the RFC 5424 SD element (syslog.<sd-id>.<field>); map them explicitly from samples.
+      - Stream mode sends session logs from the data plane, event mode from the control plane; they come from different source IPs.
+      - Only policies with 'then log' produce session events.
+
+  - id: f5_bigip
+    vendor: F5
+    product: BIG-IP (LTM, ASM / Advanced WAF, APM)
+    category: firewall
+    aliases: [f5, big-ip, bigip, asm, advanced waf, apm]
+    formats: [syslog_cef, cef, syslog_kv, syslog]
+    fingerprints:
+      - {format: [syslog_cef, cef], vendor: "^f5", weight: 1.0}
+      - {format: [syslog_kv, kv], any_keys: [policy_name, support_id], keys: [unit_hostname], weight: 0.8}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tcp
+    wazuh_native: null
+    setup:
+      - "ASM / Advanced WAF: Security > Event Logs > Logging Profiles: create a profile with Remote Storage, type ArcSight (CEF), server {collector}:{port} TCP; attach it to the virtual servers."
+      - "System events: System > Logs > Configuration > Remote Logging: add {collector} (or use a high-speed logging pool for volume)."
+      - "APM access logs: Access > Overview > Event Logs > Settings: add a log publisher to the remote destination."
+    key_fields:
+      host: [dvchost, unit_hostname, syslog.hostname]
+      src_ip: [src, ip_client]
+      user_id: [suser, username]
+      action: [act, request_status]
+      rule_name: [cs1, policy_name]
+      event_type: [cat, attack_type]
+      url_path: [request, uri]
+    event_types: [ASM violation, APM access session, LTM/system]
+    gotchas:
+      - ASM logging profiles must be attached to each virtual server; unattached ones log nothing.
+      - Remote logging over the management port bypasses high-speed logging; for volume use an HSL pool on a data VLAN.
+      - Request payloads in ASM logs can contain credentials or PII; mask them in the logging profile.
+
+  - id: imperva_cloud_waf
+    vendor: Imperva
+    product: Cloud WAF (Incapsula)
+    category: firewall
+    aliases: [imperva, incapsula, imperva waf]
+    formats: [cef, syslog_cef]
+    fingerprints:
+      - {format: [cef, syslog_cef], vendor: "incapsula|imperva", weight: 1.0}
+    transports: [api_poll, vendor_connector]
+    recommended_transport: vendor_connector
+    wazuh_native: null
+    setup:
+      - "In the Imperva console, open Logs > SIEM Logs (log setup): choose CEF, and a delivery method (push to your SFTP/S3 or pull via the log API)."
+      - Run Imperva's log downloader (or point S3 delivery at a bucket) so files land at {location} on the collector.
+    key_fields:
+      src_ip: [src]
+      action: [act, cs2]
+      url_path: [request]
+      rule_name: [cs1]
+    event_types: [Security events, Access events]
+    gotchas:
+      - Access logs are very high volume; start with security events.
+      - Log files are delivered in batches; expect minutes of delay.
+      - Files may be encrypted with your public key if configured; the downloader must decrypt them.
+
+  - id: akamai_siem
+    vendor: Akamai
+    product: App & API Protector / Kona Site Defender (SIEM integration)
+    category: firewall
+    aliases: [akamai, kona, app and api protector]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [attackData, httpMessage], weight: 1.0}
+    transports: [vendor_connector, api_poll]
+    recommended_transport: vendor_connector
+    wazuh_native: null
+    setup:
+      - In Akamai Control Center, enable SIEM integration on the security configuration and note the config id.
+      - Create an API client with READ-WRITE access to the SIEM API for that configuration.
+      - Run Akamai's SIEM connector (or Unified Log Streamer) on the collector, writing JSON lines to {location}.
+    key_fields:
+      timestamp: [httpMessage.start]
+      host: [httpMessage.host]
+      src_ip: [attackData.clientIP]
+      action: [attackData.ruleActions]
+      url_path: [httpMessage.path]
+      http_method: [httpMessage.method]
+    event_types: [WAF security events]
+    gotchas:
+      - Many attackData fields are base64 and URL-encoded, semicolon-separated lists; decode before mapping.
+      - The SIEM API keeps a short window of data; a connector outage longer than that loses events.
+      - Timestamps are epoch seconds as strings.
+
+  - id: aws_waf
+    vendor: Amazon Web Services
+    product: AWS WAF
+    category: firewall
+    aliases: [aws waf, wafv2]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [webaclId, terminatingRuleId, httpRequest], weight: 1.0}
+    transports: [s3_sqs, wazuh_module_aws]
+    recommended_transport: s3_sqs
+    wazuh_native: The Wazuh AWS module supports WAF logs delivered to S3 (bucket type waf).
+    setup:
+      - "In the WAF console, open the web ACL > Logging and metrics: enable logging to an S3 bucket named aws-waf-logs-* (or via Kinesis Data Firehose)."
+      - Add a logging filter if you only want BLOCK/COUNT actions, to control volume.
+      - Redact sensitive headers (Authorization, Cookie) in the logging configuration.
+    key_fields:
+      timestamp: [timestamp]
+      host: [httpRequest.host, webaclId]
+      src_ip: [httpRequest.clientIp]
+      action: [action]
+      rule_id: [terminatingRuleId]
+      url_path: [httpRequest.uri]
+      http_method: [httpRequest.httpMethod]
+    status:
+      vendor_field_candidates: [action]
+    event_types: [ALLOW, BLOCK, COUNT, CAPTCHA, CHALLENGE]
+    gotchas:
+      - Headers including Authorization are logged unless redacted in the logging configuration.
+      - timestamp is epoch milliseconds.
+      - Logging every ALLOW on a busy ACL is expensive; filter to BLOCK/COUNT first.
+
+  - id: zscaler_internet_access
+    vendor: Zscaler
+    product: Zscaler Internet Access (NSS)
+    category: firewall
+    aliases: [zscaler, zia, nss, zscaler nss]
+    formats: [json, syslog_json, cef, syslog_cef, syslog_kv]
+    fingerprints:
+      - {format: [cef, syslog_cef], vendor: "zscaler", weight: 1.0}
+      - {format: [json, syslog_json], any_keys: [sourcetype, event.sourcetype], match: {sourcetype: "zscaler"}, weight: 0.8}
+    transports: [syslog_tcp, http_push]
+    recommended_transport: syslog_tcp
+    wazuh_native: null
+    setup:
+      - Deploy an NSS VM (or use Cloud NSS for HTTPS push) and register it in the ZIA admin portal.
+      - "Administration > Nautilus/NSS Settings > NSS Feeds: add a Web log feed (and Firewall, DNS, Tunnel as needed) with SIEM IP {collector}, TCP port {port}, feed output type JSON or CEF."
+      - Use the Zscaler-published JSON feed format so fields arrive named; avoid the default free-text format.
+    key_fields:
+      src_ip: [event.clientip, clientip, src]
+      user_id: [event.login, login, suser]
+      action: [event.action, action, act]
+      url_domain: [event.hostname, hostname]
+    event_types: [web, firewall, dns, tunnel]
+    gotchas:
+      - The feed output format is free-form text you define; field names are whatever the feed template says. Keep the template in the PR.
+      - NSS buffers for a limited time when the SIEM is unreachable; longer outages lose data.
+      - Web logs are very high volume; filter by action (Blocked) for a first phase.
+
+  - id: netskope
+    vendor: Netskope
+    product: Netskope Security Cloud (SSE / CASB)
+    category: firewall
+    aliases: [netskope, casb, sse]
+    formats: [cef, syslog_cef, json]
+    fingerprints:
+      - {format: [cef, syslog_cef], vendor: "netskope", weight: 1.0}
+      - {format: [json], keys: [alert_type, ns_tenant_id], weight: 0.8}
+    transports: [vendor_connector, api_poll]
+    recommended_transport: vendor_connector
+    wazuh_native: null
+    setup:
+      - "Settings > Tools > REST API v2: create a token scoped to the event and alert endpoints only (or use Log Streaming to a bucket)."
+      - Run the Netskope Cloud Exchange log shipper (or log streaming to S3) so events land at {location}.
+    key_fields:
+      user_id: [suser, user]
+      src_ip: [src, srcip]
+      action: [act, action, alert_type]
+    event_types: [alerts, page, application, network]
+    gotchas:
+      - Alert and event endpoints use different schemas; onboard alerts first.
+      - API tokens are long-lived; keep them in the secret store and rotate.
+      - Page/application events are very high volume.
+
+  - id: suricata
+    vendor: OISF
+    product: Suricata IDS/IPS
+    category: network
+    aliases: [suricata, eve, eve.json]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [event_type, flow_id], weight: 1.0}
+    transports: [wazuh_agent_logfile, file_tail]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "Wazuh decodes eve.json with its JSON decoder and ships Suricata rules (log_format json)."
+    defaults: {location: /var/log/suricata/eve.json, log_format: json}
+    setup:
+      - "In suricata.yaml, enable the eve-log output (filetype: regular, filename: eve.json) with the alert type, plus dns/http/tls only if needed."
+      - Run suricata-update on a schedule so rules stay current.
+    key_fields:
+      timestamp: [timestamp]
+      host: [host, in_iface]
+      src_ip: [src_ip]
+      dst_ip: [dest_ip]
+      src_port: [src_port]
+      dst_port: [dest_port]
+      action: [alert.action, event_type]
+      rule_id: [alert.signature_id]
+      rule_name: [alert.signature]
+      vendor_severity: [alert.severity]
+      event_type: [event_type]
+    event_types: [alert, flow, dns, http, tls, anomaly]
+    gotchas:
+      - Enabling every eve type (flow, http, dns) multiplies volume. Start with alert.
+      - alert.severity is 1 (highest) to 3; it is inverted compared with most products.
+      - Packet capture drops are invisible in eve alerts; watch the stats event type.
+
+  - id: zeek
+    vendor: Zeek Project
+    product: Zeek network security monitor
+    category: network
+    aliases: [zeek, bro]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [uid, ts], any_keys: [id.orig_h, id_orig_h], weight: 1.0}
+    transports: [file_tail, wazuh_agent_logfile]
+    recommended_transport: file_tail
+    wazuh_native: Wazuh can read Zeek JSON with log_format json, but ships few Zeek rules.
+    defaults: {location: /opt/zeek/logs/current/conn.log}
+    setup:
+      - "Enable JSON logs in local.zeek: @load policy/tuning/json-logs.zeek (or redef LogAscii::use_json = T;)."
+      - "Also set redef Log::default_scope_sep = \"_\"; so id.orig_h becomes id_orig_h; dotted literal keys are ambiguous for path-based mapping."
+      - Choose which logs to onboard (notice.log and weird.log first; conn.log and dns.log are high volume).
+    key_fields:
+      timestamp: [ts]
+      src_ip: [id_orig_h]
+      dst_ip: [id_resp_h]
+      src_port: [id_orig_p]
+      dst_port: [id_resp_p]
+      action: [note, name, service]
+      event_type: [_path, note]
+    event_types: [conn, dns, http, ssl, notice, weird]
+    gotchas:
+      - "Keys like id.orig_h contain literal dots. Use Log::default_scope_sep = \"_\", or the parser reads them as nested paths."
+      - Each log type has its own schema; onboard them as separate sources or map per _path.
+      - ts is epoch seconds with microseconds.
+
+  - id: snort
+    vendor: Cisco
+    product: Snort IDS
+    category: network
+    aliases: [snort, snort3]
+    formats: [syslog, json]
+    fingerprints:
+      - {appname: "^snort", weight: 0.9}
+      - {format: [json], keys: [gid, sid, msg], weight: 0.8}
+    transports: [wazuh_agent_logfile, wazuh_remote_syslog]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: Wazuh ships Snort decoders and rules (snort-full / snort-fast formats).
+    setup:
+      - "Snort 2: output alert_syslog: LOG_AUTH LOG_ALERT, or alert_fast to a file the Wazuh agent reads (log_format snort-fast)."
+      - "Snort 3: enable alert_json in snort.lua (file = true) and read it with log_format json."
+    key_fields:
+      src_ip: [src_addr]
+      dst_ip: [dst_addr]
+      rule_name: [msg]
+      rule_id: [sid]
+    event_types: [alert]
+    gotchas:
+      - Snort 2 and Snort 3 output formats differ completely.
+      - Rule tuning is the real work; untuned community rules are noisy.
+      - Alerts lack the full packet unless unified2/pcap logging is on.
+
+  - id: bind_dns
+    vendor: ISC
+    product: BIND 9 DNS server
+    category: dns
+    aliases: [bind, named, bind9, isc bind]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^named$", weight: 0.9}
+    transports: [wazuh_agent_logfile, wazuh_remote_syslog]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: Wazuh ships named decoders and rules (zone transfers, errors).
+    setup:
+      - "In named.conf logging {}: send the security, xfer-out, update and (if needed) queries categories to syslog or a file channel with print-time yes."
+      - Query logging is very high volume; enable it only with a volume budget.
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: [security, xfer-out, update, queries]
+    gotchas:
+      - Query logs on a busy resolver produce thousands of events per second.
+      - Denied zone transfers appear in the security category, not xfer-out.
+      - RPZ hits (if used for DNS security) are their own category (rpz).
+
+  - id: windows_dns_server
+    vendor: Microsoft
+    product: Windows DNS Server
+    category: dns
+    aliases: [windows dns, microsoft dns, ad dns]
+    formats: [windows_xml, json]
+    fingerprints:
+      - {raw: "Microsoft-Windows-DNSServer", weight: 1.0}
+    transports: [wazuh_agent_eventchannel]
+    recommended_transport: wazuh_agent_eventchannel
+    wazuh_native: "Collect the Microsoft-Windows-DNSServer/Audit channel with the Wazuh agent (eventchannel)."
+    defaults: {channel: Microsoft-Windows-DNSServer/Audit}
+    setup:
+      - "The Audit channel is on by default on Windows Server 2016+; it records zone and record changes."
+      - "For queries, enable Analytical logging (Event Viewer > Applications and Services Logs > Microsoft > Windows > DNS-Server > Analytical) only with a volume budget; it is not collected via eventchannel easily."
+    key_fields: {}
+    event_types: [Audit (zone and record changes), Analytical (queries)]
+    gotchas:
+      - The DNS debug log file (dns.log) is text with a fixed width format and rotates by size; avoid it.
+      - Analytical logging is high volume and stored as an ETL trace.
+      - Record changes from DHCP dynamic updates are frequent and benign.
+
+  - id: infoblox_nios
+    vendor: Infoblox
+    product: NIOS (DNS, DHCP, IPAM)
+    category: dns
+    aliases: [infoblox, nios, bloxone]
+    formats: [syslog, syslog_cef, cef]
+    fingerprints:
+      - {format: [cef, syslog_cef], vendor: "infoblox", weight: 1.0}
+      - {appname: "^(named|dhcpd|httpd|infoblox)", raw: "infoblox", weight: 0.6}
+    transports: [syslog_tcp, wazuh_remote_syslog]
+    recommended_transport: syslog_tcp
+    wazuh_native: named and dhcpd messages decode with Wazuh's generic decoders; there is no dedicated Infoblox ruleset.
+    setup:
+      - "Grid Manager: Grid > Grid Properties > Monitoring: enable external syslog, add {collector} port {port} (TCP), choose the members and facilities."
+      - Enable the audit log (Grid Properties > General > Advanced) and send it to syslog, for admin changes.
+      - For RPZ / Threat Defense hits, enable RPZ logging; BloxOne Threat Defense can also send CEF.
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [dns queries/responses, dhcp leases, audit, rpz hits]
+    gotchas:
+      - DNS query logging on NIOS can hurt member performance; use DNS Traffic Control or data connector for volume.
+      - Audit log entries are free text; parse admin and action from the message.
+      - Each member sends separately; allow all member IPs.
+
+  - id: cisco_umbrella
+    vendor: Cisco
+    product: Umbrella (Secure Internet Gateway / DNS security)
+    category: dns
+    aliases: [umbrella, opendns, cisco umbrella]
+    formats: [csv]
+    fingerprints:
+      - {format: [csv], raw: "^\"\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\",\"", weight: 0.6}
+    transports: [s3_sqs]
+    recommended_transport: s3_sqs
+    wazuh_native: null
+    setup:
+      - "Admin > Log Management: choose an Amazon S3 bucket (Cisco-managed or your own), and the regions."
+      - For your own bucket, apply the bucket policy Umbrella provides so it can write logs.
+    key_fields: {}
+    event_types: [dnslogs, proxylogs, firewalllogs, auditlogs]
+    gotchas:
+      - Logs are CSV without a header. This agent cannot parse CSV directly; convert to JSON in Vector (parse_csv with a column list) before parser.vrl, and add the column list to the PR.
+      - Cisco-managed buckets keep data for 30 days only.
+      - Column order differs between log versions (v1 to v10); pin the version in the PR.

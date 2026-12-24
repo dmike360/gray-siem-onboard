@@ -1,0 +1,387 @@
+# Catalogue: endpoint protection, EDR and host telemetry (Windows, Linux, macOS).
+# DRAFT entries; see network_security.yaml header.
+
+version: 1
+
+products:
+  - id: windows_security_events
+    vendor: Microsoft
+    product: Windows Security event log (workstations and servers)
+    category: endpoint
+    aliases: [windows, windows events, windows event log, security log, evtx, winlog]
+    formats: [windows_xml, json]
+    fingerprints:
+      - {raw: "Microsoft-Windows-Security-Auditing", weight: 1.0}
+      - {format: [json], keys: [winlog.event_id], weight: 0.9}
+      - {format: [json], keys: [EventID, Channel], match: {Channel: "^Security$"}, weight: 0.9}
+    transports: [wazuh_agent_eventchannel]
+    recommended_transport: wazuh_agent_eventchannel
+    wazuh_native: "The Wazuh agent reads the Security channel natively (log_format eventchannel), with an extensive built-in Windows ruleset."
+    defaults: {channel: Security}
+    setup:
+      - "Configure Advanced Audit Policy by GPO (Computer Configuration > Windows Settings > Security Settings > Advanced Audit Policy Configuration): at least Logon/Logoff, Account Logon, Account Management, Detailed Tracking (Process Creation), Policy Change, Privilege Use (Sensitive)."
+      - "Enable command line in process creation events: Administrative Templates > System > Audit Process Creation > Include command line in process creation events."
+      - Raise the Security log maximum size (e.g. 1 GB on servers) so events survive agent outages.
+    key_fields:
+      timestamp: [winlog.time_created, "@timestamp", TimeCreated]
+      host: [winlog.computer_name, Computer, host.name]
+      user_id: [winlog.event_data.TargetUserName, winlog.event_data.SubjectUserName, TargetUserName]
+      src_ip: [winlog.event_data.IpAddress, IpAddress]
+      action: [winlog.event_id, EventID]
+      event_type: [winlog.task, Task]
+    event_types: ["4624/4625 logon success/failure", "4688 process creation", "4720/4728/4732 account and group changes", "1102 log cleared"]
+    gotchas:
+      - The Security log only contains what the audit policy enables. Missing events are almost always a GPO gap.
+      - "4625 failures carry the reason in SubStatus (e.g. 0xC000006A bad password, 0xC0000064 unknown user)."
+      - Domain controllers generate far more events than members; use event-ID query filters on the eventchannel location.
+
+  - id: windows_sysmon
+    vendor: Microsoft
+    product: Sysinternals Sysmon
+    category: endpoint
+    aliases: [sysmon, system monitor]
+    formats: [windows_xml, json]
+    fingerprints:
+      - {raw: "Microsoft-Windows-Sysmon", weight: 1.0}
+    transports: [wazuh_agent_eventchannel]
+    recommended_transport: wazuh_agent_eventchannel
+    wazuh_native: "Collect Microsoft-Windows-Sysmon/Operational with the Wazuh agent; Wazuh ships Sysmon rules."
+    defaults: {channel: Microsoft-Windows-Sysmon/Operational}
+    setup:
+      - Deploy Sysmon with a reviewed configuration (e.g. a community baseline tuned for your estate) by GPO, SCCM or Intune.
+      - Keep the configuration in version control and push updates with sysmon -c.
+    key_fields: {}
+    event_types: ["1 process create", "3 network connect", "7 image load", "10 process access", "11 file create", "22 DNS query"]
+    gotchas:
+      - Without a configuration file Sysmon logs very little; with a permissive one it floods.
+      - Event 10 (process access to lsass) is the key credential-theft signal and also noisy from security tools; tune exclusions.
+      - Sysmon configs are readable by local admins; attackers will read your exclusions.
+
+  - id: windows_powershell
+    vendor: Microsoft
+    product: Windows PowerShell logging
+    category: endpoint
+    aliases: [powershell, script block logging, pwsh]
+    formats: [windows_xml, json]
+    fingerprints:
+      - {raw: "Microsoft-Windows-PowerShell", weight: 1.0}
+    transports: [wazuh_agent_eventchannel]
+    recommended_transport: wazuh_agent_eventchannel
+    wazuh_native: "Collect Microsoft-Windows-PowerShell/Operational with the Wazuh agent (eventchannel)."
+    defaults: {channel: Microsoft-Windows-PowerShell/Operational}
+    setup:
+      - "GPO: Administrative Templates > Windows Components > Windows PowerShell: turn on Script Block Logging (event 4104) and Module Logging."
+      - Remove PowerShell v2 where possible; it bypasses script block logging.
+    key_fields: {}
+    event_types: ["4104 script block", "4103 module/pipeline"]
+    gotchas:
+      - Script blocks over ~32KB are split across several 4104 events.
+      - Logged scripts may contain secrets passed on the command line; restrict index access.
+      - PowerShell v2 downgrade avoids logging entirely.
+
+  - id: microsoft_defender_endpoint
+    vendor: Microsoft
+    product: Defender for Endpoint / Defender XDR
+    category: endpoint
+    aliases: [defender, mde, defender xdr, microsoft 365 defender, defender for endpoint, atp]
+    formats: [json]
+    fingerprints:
+      - {format: [json], match: {category: "^AdvancedHunting-"}, weight: 1.0}
+      - {format: [json], keys: [properties.DeviceName, category], weight: 0.8}
+    transports: [azure_eventhub]
+    recommended_transport: azure_eventhub
+    wazuh_native: Recent Wazuh versions (4.6+) include a Microsoft Graph module that can pull security alerts; the raw event stream needs Event Hub.
+    setup:
+      - "Microsoft Defender portal > Settings > Microsoft Defender XDR > Streaming API: add a stream to an Event Hub, choosing the tables (DeviceProcessEvents, DeviceLogonEvents, AlertEvidence, ...)."
+      - Create the Event Hub namespace beforehand with enough throughput units; Device* tables are high volume.
+    key_fields:
+      timestamp: [properties.Timestamp, time]
+      host: [properties.DeviceName]
+      user_id: [properties.AccountUpn, properties.AccountName, properties.InitiatingProcessAccountUpn]
+      src_ip: [properties.RemoteIP, properties.IPAddress]
+      action: [properties.ActionType]
+      event_type: [category]
+      rule_name: [properties.Title]
+    event_types: [AdvancedHunting-DeviceProcessEvents, AdvancedHunting-DeviceLogonEvents, AdvancedHunting-AlertInfo, AdvancedHunting-AlertEvidence]
+    gotchas:
+      - Each table has its own schema under properties; onboard alert tables first, then raw telemetry with a volume budget.
+      - "Records arrive wrapped in {\"records\": [...]}; split before parsing."
+      - Streaming API needs Defender for Endpoint P2 / Defender XDR licensing.
+
+  - id: crowdstrike_falcon
+    vendor: CrowdStrike
+    product: Falcon (SIEM Connector / Event Streams / FDR)
+    category: endpoint
+    aliases: [crowdstrike, falcon, cs falcon, fdr]
+    formats: [json, cef, syslog_cef]
+    fingerprints:
+      - {format: [json], keys: [metadata.eventType, event], weight: 1.0}
+      - {format: [cef, syslog_cef], vendor: "crowdstrike", weight: 1.0}
+    transports: [vendor_connector, s3_sqs]
+    recommended_transport: vendor_connector
+    wazuh_native: null
+    setup:
+      - "Falcon console > Support and resources > API clients and keys: create a client with the Event streams (read) scope only."
+      - "Install the Falcon SIEM Connector on the collector, set the client id/secret through the secret store, and set output to JSON (or CEF) file at {location}."
+      - For raw endpoint telemetry, Falcon Data Replicator (FDR) delivers to an S3 bucket with SQS notifications (s3_sqs).
+    key_fields:
+      timestamp: [metadata.eventCreationTime]
+      host: [event.ComputerName, event.Hostname]
+      user_id: [event.UserName, event.UserId]
+      src_ip: [event.LocalIP, event.UserIp]
+      action: [metadata.eventType, event.OperationName]
+      rule_name: [event.DetectName, event.Name]
+      vendor_severity: [event.SeverityName, event.Severity]
+      message: [event.DetectDescription, event.Description]
+    event_types: [DetectionSummaryEvent, AuthActivityAuditEvent, UserActivityAuditEvent, IncidentSummaryEvent]
+    gotchas:
+      - eventCreationTime is epoch milliseconds.
+      - Detection events and audit events share the stream but not the schema; map per eventType.
+      - The connector's offset file decides replay on restart; back it up with the config.
+
+  - id: sentinelone
+    vendor: SentinelOne
+    product: Singularity Endpoint
+    category: endpoint
+    aliases: [sentinelone, s1, singularity]
+    formats: [cef, syslog_cef, json]
+    fingerprints:
+      - {format: [cef, syslog_cef], vendor: "sentinel ?one", weight: 1.0}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "Management console > Settings > Integrations > Syslog: enable, host {collector}, port {port}, TLS, formatting CEF."
+      - "Settings > Notifications: choose which events (threats, activity) are sent to syslog."
+      - For raw telemetry, Cloud Funnel streams to your own S3 bucket (s3_sqs).
+    key_fields:
+      user_id: [suser, sourceUserName]
+      host: [dvchost, dhost]
+      action: [act, name]
+    event_types: [threats, management activity, device control]
+    gotchas:
+      - Only events selected under Notifications are sent; the default omits most activity.
+      - Threat and activity messages use different CEF fields.
+      - "Site/account scope: configure at the right scope or some sites are missing."
+
+  - id: sophos_central
+    vendor: Sophos
+    product: Sophos Central (endpoint, server, email)
+    category: endpoint
+    aliases: [sophos central, intercept x, sophos endpoint]
+    formats: [json, cef]
+    fingerprints:
+      - {format: [json], match: {type: "^Event::"}, weight: 1.0}
+      - {format: [cef, syslog_cef], vendor: "sophos", weight: 0.9}
+    transports: [vendor_connector, api_poll]
+    recommended_transport: vendor_connector
+    wazuh_native: null
+    setup:
+      - "Sophos Central > Global Settings > API Credentials Management: create a credential with the Service Principal ReadOnly role."
+      - Run Sophos's SIEM integration script (Sophos-Central-SIEM-Integration) on the collector with output format json, writing to {location}.
+    key_fields:
+      timestamp: [created_at, when]
+      host: [endpoint_id, source_info.ip, location]
+      user_id: [suser, user_id]
+      action: [type]
+      vendor_severity: [severity]
+      message: [name, description]
+    event_types: ["Event::Endpoint::Threat::*", "Event::Endpoint::Application*", "Event::Endpoint::UpdateFailure"]
+    gotchas:
+      - The script keeps state in a local file; losing it replays up to 24 hours.
+      - The events API keeps 24 hours of data; outages longer than that lose events.
+      - Alert and event endpoints differ; collect both.
+
+  - id: trend_micro_deep_security
+    vendor: Trend Micro
+    product: Deep Security / Cloud One Workload Security / Apex One
+    category: endpoint
+    aliases: [trend micro, deep security, apex one, vision one, cloud one]
+    formats: [cef, syslog_cef, leef, syslog_leef]
+    fingerprints:
+      - {format: [cef, syslog_cef, leef, syslog_leef], vendor: "trend ?micro", weight: 1.0}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "Deep Security: Administration > System Settings > Event Forwarding: add a syslog configuration ({collector}, {port}, TLS, CEF), then select it for agent and system events in the policy."
+      - "Apex One: Administration > Settings > Syslog: server {collector}, port {port}, format CEF."
+    key_fields:
+      host: [dvchost, dhost]
+      src_ip: [src]
+      action: [act, name]
+    event_types: [anti-malware, intrusion prevention, integrity monitoring, system events]
+    gotchas:
+      - Agents can send directly to the SIEM ('Direct forward') or via the manager; direct forward needs every agent to reach the collector.
+      - Each protection module has its own event ids and CEF fields.
+      - System events (admin actions) are separate from security events; enable both.
+
+  - id: carbon_black_cloud
+    vendor: VMware / Broadcom
+    product: Carbon Black Cloud
+    category: endpoint
+    aliases: [carbon black, cbc, cb defense]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [org_key, device_name], match: {type: "^(endpoint\\.event|alert|CB_ANALYTICS|WATCHLIST)"}, weight: 1.0}
+    transports: [s3_sqs]
+    recommended_transport: s3_sqs
+    wazuh_native: null
+    setup:
+      - "Settings > Data Forwarders: add a forwarder (alerts and/or endpoint events) to an S3 bucket you own, with the bucket policy Carbon Black provides."
+      - Configure S3 event notifications to SQS for the forwarder prefix.
+    key_fields:
+      host: [device_name]
+      user_id: [device_username, process_username]
+      src_ip: [device_external_ip, device_internal_ip]
+      action: [type, reason]
+      vendor_severity: [severity]
+    event_types: [alert, endpoint.event.procstart, endpoint.event.netconn]
+    gotchas:
+      - Files are gzip'd JSON lines; endpoint events are very high volume.
+      - Alerts and events go to separate forwarders and prefixes.
+      - Forwarders retry for a limited time when the bucket policy is wrong, then drop data.
+
+  - id: linux_auth
+    vendor: Linux
+    product: Linux authentication logs (sshd, sudo, su, PAM)
+    category: server
+    aliases: [linux, ssh, sshd, sudo, auth.log, secure, pam, linux auth]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^(sshd|sudo|su|systemd-logind|login|polkitd|useradd|usermod|passwd|CRON)$", weight: 0.9}
+    transports: [wazuh_agent_logfile]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "The Wazuh agent ships with sshd, sudo, su and PAM decoders and rules (log_format syslog)."
+    defaults: {location: /var/log/auth.log, log_format: syslog}
+    setup:
+      - Install the Wazuh agent on the hosts (configuration management or cloud-init) and enroll them in an agent group per environment.
+      - "Collect /var/log/auth.log (Debian/Ubuntu) or /var/log/secure (RHEL); on journald-only systems forward journald to rsyslog or use the agent's journald support."
+      - "sshd: LogLevel VERBOSE records the key fingerprint used for each login."
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: [sshd login success/failure, sudo commands, su, useradd/usermod]
+    gotchas:
+      - The file differs by distribution (auth.log vs secure).
+      - Containers and minimal images often log only to journald.
+      - sudo logs the command but not its output; enable sudo I/O logging for privileged hosts if needed.
+
+  - id: linux_auditd
+    vendor: Linux
+    product: Linux Audit (auditd)
+    category: server
+    aliases: [auditd, audit.log, linux audit]
+    formats: [kv]
+    fingerprints:
+      - {raw: "^type=[A-Z_]+ msg=audit\\(", weight: 1.0}
+    transports: [wazuh_agent_logfile]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "The Wazuh agent decodes audit.log (log_format audit) and ships audit rules."
+    defaults: {location: /var/log/audit/audit.log, log_format: audit}
+    setup:
+      - Deploy an audit rules file (e.g. /etc/audit/rules.d/gray.rules) watching identity files, sudoers, SSH config and execve for privileged users.
+      - "Tag rules with -k keys (e.g. -k identity) so detections can match on the key."
+    key_fields: {}
+    event_types: [SYSCALL, EXECVE, USER_LOGIN, USER_AUTH, CONFIG_CHANGE]
+    gotchas:
+      - One action produces several records (SYSCALL, EXECVE, PATH, PROCTITLE) joined by the msg=audit(time:serial) id.
+      - Broad execve rules can produce enormous volume and CPU load.
+      - Values may be hex-encoded (proctitle, paths with spaces).
+
+  - id: macos_unified_logs
+    vendor: Apple
+    product: macOS unified logging
+    category: endpoint
+    aliases: [macos, mac, osx, unified logging]
+    formats: [json, text]
+    fingerprints:
+      - {format: [json], keys: [subsystem, eventMessage, processImagePath], weight: 1.0}
+    transports: [wazuh_agent_logfile]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "The Wazuh macOS agent reads unified logs with log_format macos and a predicate query."
+    defaults: {location: macos, log_format: macos}
+    setup:
+      - Deploy the Wazuh agent to Macs via MDM and approve full-disk access for it with a configuration profile.
+      - "Use a <query> predicate on the macos localfile to limit collection (e.g. authentication, sudo, tcc subsystems)."
+    key_fields:
+      timestamp: [timestamp]
+      host: [host]
+      event_type: [subsystem, category]
+      message: [eventMessage]
+    event_types: [authentication, sudo, TCC decisions, Gatekeeper]
+    gotchas:
+      - Without a predicate, unified logging produces extreme volume.
+      - Full-disk access must be granted by MDM profile; users cannot approve it silently.
+      - Many messages are <private> unless logging profiles enable private data.
+
+  - id: osquery
+    vendor: osquery project
+    product: osquery
+    category: endpoint
+    aliases: [osquery, osqueryd, fleet]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [name, hostIdentifier, calendarTime], weight: 1.0}
+    transports: [wazuh_module_osquery, file_tail]
+    recommended_transport: wazuh_module_osquery
+    wazuh_native: The Wazuh agent's osquery wodle runs osqueryd and forwards results.
+    setup:
+      - Install osquery and deploy query packs (version-controlled) for the questions you care about (listening ports, users, startup items).
+    key_fields:
+      host: [hostIdentifier]
+      action: [name, action]
+      event_type: [name]
+    event_types: [differential results per scheduled query]
+    gotchas:
+      - Results are per-query; each pack query is effectively its own schema under columns.
+      - The first run reports the full current state as added rows.
+      - Expensive queries (file hashing) hurt endpoints; test on a canary group.
+
+  - id: eset_protect
+    vendor: ESET
+    product: ESET PROTECT
+    category: endpoint
+    aliases: [eset, eset protect, era]
+    formats: [syslog_json, json, syslog_leef, leef]
+    fingerprints:
+      - {format: [syslog_json, json], keys: [event_type, hostname, os_name], weight: 0.7}
+      - {format: [syslog_leef, leef], vendor: "eset", weight: 1.0}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "ESET PROTECT web console > More > Settings > Syslog server: enable, host {collector}, port {port}, format JSON (or LEEF), transport TLS/TCP."
+      - "Enable 'Export logs to Syslog' with the minimum severity under Logging."
+    key_fields:
+      host: [hostname]
+      user_id: [username]
+      action: [event_type, action_taken]
+      vendor_severity: [severity]
+      message: [event]
+    event_types: [Threat_Event, FirewallAggregated_Event, HipsAggregated_Event, Audit_Event]
+    gotchas:
+      - Events are exported only at or above the configured minimum severity.
+      - Audit_Event records console admin actions; keep it.
+      - JSON is wrapped in syslog; mind the maximum message size.
+
+  - id: symantec_endpoint_protection
+    vendor: Broadcom
+    product: Symantec Endpoint Protection (SEPM)
+    category: endpoint
+    aliases: [symantec, sep, sepm]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^SymantecServer", weight: 1.0}
+    transports: [syslog_tcp, syslog_udp]
+    recommended_transport: syslog_tcp
+    wazuh_native: Wazuh has generic Symantec decoders for some message types; check with wazuh-logtest.
+    setup:
+      - "SEPM: Admin > Servers > Local Site > Configure External Logging: enable transmission to syslog, server {collector}, port {port}, and select the log types (risk, administrative, client activity)."
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [Risk, Administrative, Agent activity, Network threat protection]
+    gotchas:
+      - Messages are comma-separated text inside syslog; field extraction is per log type.
+      - Logs are sent on an interval, not in real time.
+      - Each SEPM site configures external logging separately.

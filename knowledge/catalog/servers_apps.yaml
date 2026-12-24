@@ -1,0 +1,521 @@
+# Catalogue: web servers, databases, middleware, email, virtualisation/backup, and
+# custom applications. DRAFT entries unless `curation: curated`; see network_security.yaml.
+
+version: 1
+
+products:
+  - id: apache_httpd
+    vendor: Apache Software Foundation
+    product: Apache HTTP Server
+    category: server
+    aliases: [apache, httpd, apache2]
+    formats: [clf, json]
+    fingerprints:
+      - {format: [clf], weight: 0.6}
+    transports: [wazuh_agent_logfile, file_tail]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "The Wazuh agent decodes combined access logs (log_format apache) with built-in web attack rules."
+    defaults: {location: /var/log/apache2/access.log, log_format: apache}
+    setup:
+      - "Use the combined LogFormat (or a JSON LogFormat if you want the normalised path): CustomLog ${APACHE_LOG_DIR}/access.log combined."
+      - Log the real client IP behind proxies with mod_remoteip.
+    key_fields: {}
+    event_types: [access, error]
+    gotchas:
+      - Behind a load balancer the client IP is the balancer's unless mod_remoteip is configured.
+      - Query strings can contain tokens; mask them in the LogFormat.
+      - The combined format is detected but not parsed by this agent; use the native decoder or switch to a JSON LogFormat.
+
+  - id: nginx
+    vendor: F5
+    product: NGINX
+    category: server
+    aliases: [nginx, nginx plus]
+    formats: [clf, json]
+    fingerprints:
+      - {format: [clf], weight: 0.6}
+      - {format: [json], keys: [remote_addr, request_uri, status], weight: 0.8}
+    transports: [wazuh_agent_logfile, file_tail]
+    recommended_transport: file_tail
+    wazuh_native: "Wazuh decodes the default combined access log (log_format apache style) and nginx error logs."
+    defaults: {location: /var/log/nginx/access.log, log_format: apache}
+    setup:
+      - "For the normalised path, define a JSON log_format: log_format gray escape=json '{\"time\":\"$time_iso8601\",\"remote_addr\":\"$remote_addr\",\"request_method\":\"$request_method\",\"request_uri\":\"$request_uri\",\"status\":\"$status\",\"host\":\"$host\",\"http_user_agent\":\"$http_user_agent\"}'; then access_log /var/log/nginx/access.json gray;"
+      - Use real_ip_header X-Forwarded-For with set_real_ip_from for your load balancers.
+    key_fields:
+      timestamp: [time]
+      host: [host]
+      src_ip: [remote_addr]
+      http_method: [request_method]
+      url_path: [request_uri]
+      http_status: [status]
+      user_agent: [http_user_agent]
+    event_types: [access, error]
+    gotchas:
+      - escape=json is required or quotes in user agents break the JSON.
+      - $request_uri includes the query string; mask secrets in it.
+      - The client IP is the proxy's unless real_ip is configured.
+
+  - id: microsoft_iis
+    vendor: Microsoft
+    product: Internet Information Services (IIS)
+    category: server
+    aliases: [iis, internet information services]
+    formats: [w3c]
+    fingerprints:
+      - {format: [w3c], weight: 0.8}
+    transports: [wazuh_agent_logfile]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "The Wazuh agent decodes W3C IIS logs (log_format iis) with web attack rules."
+    defaults: {location: "C:\\inetpub\\logs\\LogFiles\\W3SVC1\\u_ex%y%m%d.log", log_format: iis}
+    setup:
+      - "IIS Manager > Logging: format W3C, add the fields date, time, c-ip, cs-username, cs-method, cs-uri-stem, cs-uri-query, sc-status, cs(User-Agent), and X-Forwarded-For as a custom field behind proxies."
+      - Set log rollover to daily with UTC.
+    key_fields: {}
+    event_types: [access]
+    gotchas:
+      - Field order follows the #Fields header; changing fields mid-day changes the layout.
+      - c-ip is the proxy behind a load balancer; add X-Forwarded-For as a custom field.
+      - The location pattern must use the date variables or the agent stops after rollover.
+
+  - id: haproxy
+    vendor: HAProxy Technologies
+    product: HAProxy
+    category: server
+    aliases: [haproxy]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^haproxy$", weight: 0.9}
+    transports: [syslog_udp, file_tail]
+    recommended_transport: syslog_udp
+    wazuh_native: null
+    setup:
+      - "global: log {collector}:{port} local0; in the frontend: option httplog (or a JSON log-format string for named fields)."
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [http access]
+    gotchas:
+      - The default httplog line is positional; define a JSON log-format for the normalised path.
+      - HAProxy logs only via syslog (UDP by default) or stdout.
+      - Capture headers explicitly (capture request header) to log X-Forwarded-For or user agent.
+
+  - id: postgresql
+    vendor: PostgreSQL Global Development Group
+    product: PostgreSQL (server log / pgAudit)
+    category: server
+    aliases: [postgres, postgresql, pgaudit, rds postgres]
+    formats: [syslog, json]
+    fingerprints:
+      - {appname: "^postgres", weight: 0.9}
+      - {format: [json], keys: [error_severity, backend_type], weight: 0.9}
+    transports: [wazuh_agent_logfile, file_tail]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "Wazuh ships PostgreSQL decoders for the standard log_line_prefix (log_format postgresql-log)."
+    defaults: {log_format: postgresql-log}
+    setup:
+      - "postgresql.conf: log_connections = on, log_disconnections = on, log_line_prefix = '%m [%p] %q%u@%d %h '."
+      - "For object-level audit, install pgAudit (shared_preload_libraries = 'pgaudit', pgaudit.log = 'ddl, role')."
+      - "PostgreSQL 15+: log_destination = 'jsonlog' gives named fields for the normalised path."
+    key_fields:
+      timestamp: [timestamp]
+      host: [host, dbname]
+      user_id: [user]
+      src_ip: [remote_host]
+      action: [message, command_tag]
+      vendor_severity: [error_severity]
+    event_types: [connection authorized, password authentication failed, pgAudit DDL/ROLE]
+    gotchas:
+      - Wazuh's decoder depends on log_line_prefix; a custom prefix needs a custom decoder.
+      - pgaudit.log = 'all' logs every read; do not enable it on busy databases.
+      - Statements may include literal secrets (CREATE ROLE ... PASSWORD); restrict access to the index.
+
+  - id: mysql
+    vendor: Oracle / MariaDB Foundation
+    product: MySQL / MariaDB (error log, audit plugin)
+    category: server
+    aliases: [mysql, mariadb, percona, rds mysql]
+    formats: [json, csv, syslog]
+    fingerprints:
+      - {format: [json], keys: [class, event, connection_id], weight: 0.9}
+      - {appname: "^(mysqld|mariadbd)", weight: 0.8}
+    transports: [wazuh_agent_logfile, file_tail]
+    recommended_transport: file_tail
+    wazuh_native: Wazuh ships decoders for the MySQL error log (log_format mysql_log); audit plugin logs need custom handling.
+    setup:
+      - "MySQL Enterprise / Percona: enable the audit log plugin with audit_log_format=JSON and a connection + DDL filter."
+      - "MariaDB: install server_audit (server_audit_events=CONNECT,QUERY_DDL, server_audit_logging=ON)."
+    key_fields:
+      timestamp: [timestamp]
+      user_id: [account.user, login.user]
+      src_ip: [login.ip, account.host]
+      action: [event, class]
+    event_types: [connect, disconnect, query (DDL), table_access]
+    gotchas:
+      - Community MySQL has no audit plugin; use MariaDB's server_audit or Percona's.
+      - Logging all queries is unsustainable; restrict to connections and DDL.
+      - Failed logins appear in the error log only with log_error_verbosity = 3.
+
+  - id: microsoft_sql_server
+    vendor: Microsoft
+    product: SQL Server (SQL Server Audit)
+    category: server
+    aliases: [mssql, sql server, microsoft sql]
+    formats: [windows_xml, json]
+    fingerprints:
+      - {raw: "MSSQLSERVER|MSSQL\\$", weight: 0.9}
+    transports: [wazuh_agent_eventchannel]
+    recommended_transport: wazuh_agent_eventchannel
+    wazuh_native: "Send SQL Server Audit to the Windows Application log and collect it with the Wazuh agent (eventchannel); Wazuh has MSSQL rules for login failures."
+    defaults: {channel: Application}
+    setup:
+      - "CREATE SERVER AUDIT gray TO APPLICATION_LOG; ALTER SERVER AUDIT gray WITH (STATE = ON);"
+      - "CREATE SERVER AUDIT SPECIFICATION with FAILED_LOGIN_GROUP, SERVER_ROLE_MEMBER_CHANGE_GROUP, DATABASE_PERMISSION_CHANGE_GROUP, AUDIT_CHANGE_GROUP."
+    key_fields: {}
+    event_types: ["18456 login failed", server role membership changes, audit changes]
+    gotchas:
+      - Writing to the Security log needs extra privileges; the Application log is simpler.
+      - Failed logins (18456) are also in the SQL error log by default.
+      - Audit specifications are per instance; replicate on every instance.
+
+  - id: oracle_database
+    vendor: Oracle
+    product: Oracle Database (unified auditing)
+    category: server
+    aliases: [oracle, oracle db, oracle database]
+    formats: [syslog, kv]
+    fingerprints:
+      - {raw: "(Oracle Unified Audit|ORACLE_AUDIT|ACTION :\\[)", weight: 0.8}
+    transports: [file_tail, syslog_tcp]
+    recommended_transport: syslog_tcp
+    wazuh_native: Wazuh has limited Oracle decoders; validate with wazuh-logtest.
+    setup:
+      - "Enable unified auditing and create policies for logons, privilege use and DDL (CREATE AUDIT POLICY ... ; AUDIT POLICY ...)."
+      - "Write audit records to syslog: UNIFIED_AUDIT_SYSTEMLOG='LOCAL0.INFO' (Linux, 18c+), and forward local0 to {collector}."
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [LOGON, failed LOGON (ORA-01017), GRANT, DDL]
+    gotchas:
+      - Only a subset of audit fields is written to syslog; the full record stays in UNIFIED_AUDIT_TRAIL.
+      - Mixed mode auditing (traditional + unified) splits the trail; move to pure unified.
+      - Auditing SYS operations needs AUDIT_SYS_OPERATIONS on older versions.
+
+  - id: mongodb
+    vendor: MongoDB
+    product: MongoDB (auditLog)
+    category: server
+    aliases: [mongodb, mongo, atlas]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [atype, param], any_keys: [users, local, remote], weight: 1.0}
+    transports: [file_tail]
+    recommended_transport: file_tail
+    wazuh_native: null
+    defaults: {location: /var/log/mongodb/auditLog.json}
+    setup:
+      - "mongod.conf: auditLog: {destination: file, format: JSON, path: /var/log/mongodb/auditLog.json, filter: '{ atype: { $in: [\"authenticate\", \"createUser\", \"grantRolesToUser\", \"dropDatabase\"] } }'}"
+      - Auditing needs MongoDB Enterprise or Atlas (Atlas exposes audit logs via API).
+    key_fields:
+      timestamp: [ts.$date]
+      user_id: [users.0.user, param.user]
+      src_ip: [remote.ip]
+      action: [atype]
+      outcome_reason: [result]
+    status:
+      rules:
+        - {when: {field: result, equals: 0}, status: success}
+        - {when: {field: result, gte: 1}, status: failure}
+      default: unknown
+    event_types: [authenticate, createUser, grantRolesToUser, dropDatabase]
+    gotchas:
+      - result is 0 on success and an error code otherwise (18 = auth failed).
+      - Community edition has no audit log.
+      - Without a filter, auditing every CRUD operation is very expensive.
+
+  - id: squid_proxy
+    vendor: Squid project
+    product: Squid proxy
+    category: server
+    aliases: [squid, web proxy]
+    formats: [text]
+    fingerprints:
+      - {raw: "^\\d{10}\\.\\d{3}\\s+\\d+ \\S+ [A-Z_]+/\\d{3} ", weight: 1.0}
+    transports: [wazuh_agent_logfile]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: "Wazuh ships Squid access-log decoders and rules (log_format squid)."
+    defaults: {location: /var/log/squid/access.log, log_format: squid}
+    setup:
+      - Keep the native access.log format; enable authentication so the user field is populated.
+    key_fields: {}
+    event_types: [TCP_DENIED, TCP_MISS, TCP_TUNNEL]
+    gotchas:
+      - The native format timestamp is epoch seconds with milliseconds.
+      - HTTPS shows only CONNECT host:port unless SSL bump is used.
+      - URLs may contain tokens in query strings.
+
+  - id: openvpn
+    vendor: OpenVPN
+    product: OpenVPN (Community / Access Server)
+    category: network
+    aliases: [openvpn, vpn]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^(openvpn|openvpnas)", weight: 0.9}
+    transports: [wazuh_agent_logfile, wazuh_remote_syslog]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: Wazuh ships OpenVPN decoders for connection and authentication messages.
+    setup:
+      - "server.conf: log-append /var/log/openvpn.log (or syslog), verb 3; status file for current sessions."
+      - "Access Server: Configuration > Log Settings, enable syslog to {collector}."
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [peer connection initiated, AUTH_FAILED, TLS errors]
+    gotchas:
+      - The client's common name, not the username, appears in many messages.
+      - verb 4+ logs packet-level noise.
+      - Access Server and Community edition log differently.
+
+  - id: postfix
+    vendor: Postfix
+    product: Postfix MTA
+    category: email
+    aliases: [postfix, mta, smtp]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^postfix/", weight: 1.0}
+    transports: [wazuh_agent_logfile]
+    recommended_transport: wazuh_agent_logfile
+    wazuh_native: Wazuh ships Postfix decoders and rules (rejects, relay attempts, SASL failures).
+    defaults: {location: /var/log/mail.log, log_format: syslog}
+    setup:
+      - Collect /var/log/mail.log (or maillog on RHEL); enable smtpd_tls_loglevel = 1 for TLS details.
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: [reject, SASL authentication failed, relay access denied]
+    gotchas:
+      - One message produces several lines linked by queue id.
+      - SASL authentication failures are the brute-force signal for submission ports.
+      - Logs contain recipient addresses (PII).
+
+  - id: proofpoint_tap
+    vendor: Proofpoint
+    product: Targeted Attack Protection (TAP) SIEM API
+    category: email
+    aliases: [proofpoint, tap, proofpoint tap]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [messageID, threatsInfoMap], weight: 1.0}
+    transports: [api_poll, vendor_connector]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - "TAP dashboard > Settings > Connected Applications: create a service credential (principal + secret), stored in the secret store."
+      - Poll the SIEM API /v2/siem/all endpoint every 5 minutes with sinceSeconds/sinceTime.
+    key_fields:
+      timestamp: [messageTime, clickTime]
+      user_id: [recipient.0, recipient]
+      src_ip: [senderIP, clickIP]
+      action: [threatsInfoMap.0.classification, threatStatus]
+      rule_name: [threatsInfoMap.0.threat]
+    event_types: [messagesDelivered, messagesBlocked, clicksPermitted, clicksBlocked]
+    gotchas:
+      - clicksPermitted (a user clicked a malicious link that was allowed) is the high-value event.
+      - The API returns up to 1 hour per request and keeps 7 days.
+      - Recipient and sender addresses are PII.
+
+  - id: mimecast
+    vendor: Mimecast
+    product: Mimecast Email Security (SIEM logs)
+    category: email
+    aliases: [mimecast]
+    formats: [json, kv]
+    fingerprints:
+      - {format: [json], keys: [aggregateId, processingId], weight: 0.8}
+    transports: [api_poll, vendor_connector]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - "Administration > Services > API and Platform Integrations: create an API 2.0 application with SIEM log access, credentials in the secret store."
+      - Poll the SIEM batch/stream endpoints with the returned continuation token.
+    key_fields:
+      timestamp: [timestamp, datetime]
+      user_id: [Rcpt, recipient]
+      src_ip: [IP, senderIp]
+      action: [Act, action]
+    event_types: [receipt, process, delivery, TTP URL, TTP attachment, impersonation]
+    gotchas:
+      - Older API 1.0 returns key=value text; API 2.0 returns JSON.
+      - The continuation token must be stored or data is re-read.
+      - Logs contain email addresses and subjects (PII).
+
+  - id: cisco_secure_email
+    vendor: Cisco
+    product: Secure Email Gateway (ESA / IronPort)
+    category: email
+    aliases: [esa, ironport, cisco esa, secure email]
+    formats: [syslog]
+    fingerprints:
+      - {raw: "(Info|Warning): (MID|ICID|DCID) \\d+", weight: 1.0}
+    transports: [syslog_tcp, wazuh_remote_syslog]
+    recommended_transport: syslog_tcp
+    wazuh_native: Wazuh has IronPort/ESA decoders for mail logs in some ruleset versions; check with wazuh-logtest.
+    setup:
+      - "System Administration > Log Subscriptions: add a log of type 'Consolidated Event Logs' (or mail_logs) with retrieval method Syslog Push to {collector}:{port} TCP."
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [MID message events, ICID connections, AMP/outbreak verdicts]
+    gotchas:
+      - Mail logs spread one message across many lines keyed by MID.
+      - Consolidated Event Logs give one line per message with named fields; prefer them.
+      - Syslog push uses the management interface by default.
+
+  - id: vmware_esxi
+    vendor: VMware / Broadcom
+    product: ESXi hosts
+    category: infrastructure
+    aliases: [esxi, vmware, vsphere host, hypervisor]
+    formats: [syslog]
+    fingerprints:
+      - {appname: "^(hostd|vpxa|vmkernel|vobd|shell|sshd|Hostd)$", raw: "esx|vmk", weight: 0.8}
+    transports: [syslog_tls, syslog_udp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "esxcli system syslog config set --loghost='ssl://{collector}:{port}' (or tcp:// / udp://), then esxcli system syslog reload."
+      - "Open the outbound firewall: esxcli network firewall ruleset set -r syslog -e true."
+      - For TLS, add the internal CA to the host's trusted store (esxcli or vCenter certificate management).
+      - Configure the same with a host profile so new hosts inherit it.
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: [hostd logins, shell/SSH sessions, VM power operations, lockdown mode changes]
+    gotchas:
+      - ESXi buffers few messages; a collector outage loses events.
+      - Shell and SSH use on ESXi is rare and high signal, especially enabling SSH.
+      - Ransomware groups target ESXi directly; prioritise hostd and shell logs.
+
+  - id: vmware_vcenter
+    vendor: VMware / Broadcom
+    product: vCenter Server (VCSA)
+    category: infrastructure
+    aliases: [vcenter, vcsa, vsphere]
+    formats: [syslog, syslog_kv]
+    fingerprints:
+      - {appname: "^(vpxd|vpxd-svcs|sso|vmware-sts|applmgmt)", weight: 0.9}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "VAMI (https://<vcenter>:5480) > Syslog: add a forwarding target {collector}, port {port}, protocol TLS/TCP."
+      - vCenter events and tasks (e.g. VM deleted, permission changed) are in vpxd logs; SSO logins in the sso logs.
+    key_fields:
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+    event_types: [SSO login, permission changes, VM deletion, snapshot deletion]
+    gotchas:
+      - Up to three forwarding targets are supported.
+      - Events are free text; permission and role changes need per-message extraction.
+      - Snapshot and VM deletions are pre-ransomware signals.
+
+  - id: veeam_backup
+    vendor: Veeam
+    product: Veeam Backup & Replication
+    category: infrastructure
+    aliases: [veeam, veeam backup]
+    formats: [syslog, syslog_kv]
+    fingerprints:
+      - {raw: "Veeam", appname: "Veeam", weight: 0.9}
+    transports: [syslog_tls, syslog_udp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "Console > Main menu > Options > Event Forwarding (v12+): add a syslog server {collector}, port {port}, transport TLS/TCP."
+      - Ensure Windows event logging for Veeam is also on as a fallback.
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [job results, backup deletion, user and role changes, malware detection (v12.1+)]
+    gotchas:
+      - Older versions only write to the Windows event log (Veeam Backup channel); use eventchannel there.
+      - Deletion of backups or restore points is a top ransomware precursor.
+      - Job failure noise can bury security events; alert on deletions and config changes separately.
+
+  - id: citrix_netscaler
+    vendor: Cloud Software Group
+    product: NetScaler ADC / Gateway (Citrix ADC)
+    category: network
+    aliases: [netscaler, citrix adc, citrix gateway, citrix]
+    formats: [syslog]
+    fingerprints:
+      - {raw: "(SSLVPN|AAA|CMD_EXECUTED|UI CMD_EXECUTED|TCP CONN)", weight: 0.7}
+    transports: [syslog_tcp, syslog_udp]
+    recommended_transport: syslog_tcp
+    wazuh_native: null
+    setup:
+      - "add audit syslogAction gray {collector} -serverPort {port} -logLevel ALL -transport TCP"
+      - "add audit syslogPolicy gray_pol true gray; bind system global gray_pol -priority 100"
+    key_fields:
+      host: [syslog.hostname]
+    event_types: [SSLVPN LOGIN/LOGOUT, AAA authentication, CMD_EXECUTED (admin commands)]
+    gotchas:
+      - Gateway logins and admin command logs come from the same action; separate them in detections.
+      - Recent NetScaler vulnerabilities make CMD_EXECUTED and new admin users high priority.
+      - logLevel ALL includes debug noise; tune after a week.
+
+  - id: custom_json_application
+    vendor: In-house
+    product: Custom application or service emitting JSON logs
+    category: application
+    curation: curated
+    knowledge_family: generic_jsonl
+    aliases: [custom, custom app, in-house, internal service, microservice, json logs]
+    formats: [json]
+    fingerprints: []
+    transports: [file_tail, http_push, kubernetes_logs]
+    recommended_transport: file_tail
+    wazuh_native: null
+    setup:
+      - The service owner documents the log path and the field names for time, user, action and outcome.
+    key_fields: {}
+    event_types: [app_log]
+    gotchas:
+      - See knowledge/generic_jsonl.yaml.
+
+  - id: web_application_admin_audit
+    vendor: In-house
+    product: Web application / admin portal security audit log
+    category: application
+    curation: curated
+    knowledge_family: web_app_security
+    aliases: [admin portal, back office, web app audit, admin audit log]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [event.action, actor.id], weight: 0.6}
+    transports: [file_tail, http_push, kubernetes_logs]
+    recommended_transport: file_tail
+    wazuh_native: null
+    setup:
+      - The application writes a dedicated security audit log, one JSON object per line.
+    key_fields: {}
+    event_types: [admin.login, admin.role.grant, admin.impersonate.start]
+    gotchas:
+      - See knowledge/web_app_security.yaml.
+
+  - id: payment_webhooks
+    vendor: Payment providers
+    product: Payment provider webhooks (Paystack, Stripe, Flutterwave)
+    category: application
+    curation: curated
+    knowledge_family: payment_providers
+    aliases: [paystack, stripe, flutterwave, payments, payment webhooks]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [event, data], match: {event: "^(charge|transfer|refund|customer|subscription)\\."}, weight: 0.8}
+    transports: [http_push]
+    recommended_transport: http_push
+    wazuh_native: null
+    setup:
+      - Register the webhook endpoint with the provider and verify signatures at the proxy.
+    key_fields: {}
+    event_types: [charge.success, transfer.failed, refund.processed]
+    gotchas:
+      - See knowledge/payment_providers.yaml.

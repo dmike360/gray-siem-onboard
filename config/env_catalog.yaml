@@ -1,0 +1,121 @@
+# Environment catalogue: WHERE each source's logs live and WHERE they land in
+# the SIEM. Locations and account hints only.
+#
+# THIS FILE MUST NEVER CONTAIN SECRETS. No tokens, keys, passwords, signing
+# secrets or connection strings with embedded credentials. Account ids and
+# bucket names are hints for the human provisioning step, not credentials.
+# All identifiers below are placeholders until the platform team fills them in.
+
+version: 1
+
+# Target SIEM.
+#   platform       generic | wazuh. With wazuh, every integration also gets a
+#                  wazuh/ directory: rules XML, ossec.conf <localfile> block, a
+#                  Vector pipeline that writes Gray-normalised JSON for the Wazuh
+#                  agent, and wazuh-logtest inputs with expected rule ids.
+#   query_dialect  dialect of health_spec.yaml's primary `query_snippet`
+#                  (spl | esql | kql | wazuh). All dialects are always emitted.
+siem:
+  platform: wazuh
+  query_dialect: wazuh
+  wazuh:
+    alerts_index: wazuh-alerts-*
+    # Where Vector writes normalised events and the Wazuh agent reads them.
+    normalized_log_dir: /var/log/gray/normalized
+    vector_config_dir: /etc/vector/gray
+    # Every event from a source matches its base rule. Level 3 is Wazuh's default
+    # log_alert_level, so every event is indexed in wazuh-alerts-* and silence is
+    # measurable. Set 0 to index only detections (then measure silence from
+    # wazuh-archives-* with logall_json enabled).
+    base_rule_level: 3
+    # Gray severity -> Wazuh rule level (0-15) for detection rules.
+    level_map: { informational: 3, low: 5, medium: 8, high: 12, critical: 14 }
+    # Custom rule ids must be unique across the manager. Each source owns a block
+    # of 100 ids starting at sources.<name>.wazuh.rule_id_base.
+    rule_id_range: [100000, 119999]
+    rule_id_block: 100
+
+# Per source, an optional `health:` block overrides the knowledge-file defaults:
+#   health: { expected_events_per_min: 200, silence_window_min: 20 }
+
+sources:
+  cloudflare_waf:
+    siem_index: gray-edge-cloudflare-waf
+    location: s3://gray-logpush-placeholder/cloudflare/firewall_events/
+    account_hint: Cloudflare account "Gray" -> zone for the public apex domain
+    static_fields: {}
+    owner_team: platform-edge
+    wazuh: { rule_id_base: 100100 }
+
+  aws_cloudtrail:
+    siem_index: gray-cloud-aws-cloudtrail
+    location: s3://gray-org-trail-placeholder/AWSLogs/
+    account_hint: AWS Organisations log-archive account (placeholder 111111111111); trail in eu-west-1
+    static_fields:
+      cloud_provider: aws
+    owner_team: platform-cloud
+    wazuh: { rule_id_base: 100200 }
+
+  kubernetes_audit:
+    siem_index: gray-k8s-audit
+    location: CloudWatch log group /aws/eks/gray-prod-eks-1/cluster (log stream prefix kube-apiserver-audit)
+    account_hint: EKS cluster gray-prod-eks-1 in AWS workload account (placeholder 222222222222)
+    static_fields:
+      # Audit events carry no host; the cluster name is the host.
+      host: gray-prod-eks-1
+    owner_team: platform-k8s
+    wazuh: { rule_id_base: 100300 }
+
+  gray_custom_service:
+    siem_index: gray-app-wallet-api
+    location: /var/log/gray/wallet-api/*.jsonl on wallet-api nodes
+    account_hint: wallet-api deployment, namespace payments
+    static_fields: {}
+    owner_team: payments-eng
+    wazuh: { rule_id_base: 100400 }
+
+  okta_system_log:
+    siem_index: gray-identity-okta
+    location: Okta System Log API (/api/v1/logs) for the Gray workforce org
+    account_hint: Okta org gray.okta.example (placeholder)
+    static_fields:
+      # Okta events carry no host; the org domain is the host.
+      host: gray.okta.example
+    owner_team: it-identity
+    wazuh: { rule_id_base: 100500 }
+
+  paystack_webhooks:
+    siem_index: gray-payments-paystack
+    location: HTTPS webhook receiver behind the payments gateway (path to be assigned)
+    account_hint: Paystack business account, live mode (placeholder)
+    static_fields:
+      host: paystack-webhook-receiver
+    owner_team: payments-eng
+    wazuh: { rule_id_base: 100600 }
+
+  marketing_dashboard:
+    siem_index: gray-app-marketing
+    location: /var/log/marketing-dashboard/access.jsonl
+    account_hint: marketing site VM
+    static_fields: {}
+    owner_team: growth
+    wazuh: { rule_id_base: 100700 }
+
+  admin_portal:
+    siem_index: wazuh-alerts-*
+    location: /var/log/admin-portal/security.jsonl
+    account_hint: admin-portal VMs (placeholder)
+    static_fields: {}
+    owner_team: appsec
+    wazuh: { rule_id_base: 100800 }
+
+  cyberark_vault:
+    siem_index: wazuh-alerts-*
+    location: syslog over TLS from the Vault servers to the collector
+    account_hint: PAM Vault (primary + DR) (placeholder)
+    static_fields: {}
+    owner_team: pam
+    # Values for the transport playbook placeholders (knowledge/catalog/_transports.yaml).
+    # Host names and ports only, never secrets. collector is left for platform to decide.
+    transport_params: { port: 6514 }
+    wazuh: { rule_id_base: 100900 }

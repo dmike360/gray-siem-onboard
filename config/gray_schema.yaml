@@ -1,0 +1,173 @@
+# Gray SIEM canonical event schema.
+#
+# This file is THE CONTRACT. Every generated parser, field mapping and detection
+# must emit only the field names listed here. Anything a source emits that is not
+# in this schema is passed through under `unmapped.<original.path>` and listed in
+# validation_report.md as "unmapped fields — review required".
+#
+# Rules
+#   - Field names are lowercase snake_case, flat (no nesting) except `unmapped.*`.
+#   - required: true      -> validation FAILS if any fixture event lacks it.
+#   - security_relevant   -> not required, but validation reports coverage % and
+#                            the runbook flags its absence for the SOC.
+#   - enum                -> parser must normalise vendor values into this set.
+#
+# Changing this file rewrites everything downstream. Schema changes require
+# security review.
+
+version: 1
+
+fields:
+  # ---------------------------------------------------------------- required
+  timestamp:
+    type: datetime
+    required: true
+    description: Event time in RFC3339 UTC with millisecond precision (e.g. 2026-11-02T08:15:30.123Z). Normalised from vendor epoch/ISO formats.
+  host:
+    type: string
+    required: true
+    description: The system that emitted or observed the event (edge hostname, AWS service endpoint, cluster name, tenant domain, node).
+  source:
+    type: string
+    required: true
+    description: Registry source name (e.g. cloudflare_waf). Set by the parser, never taken from the event.
+  severity:
+    type: string
+    required: true
+    enum: [informational, low, medium, high, critical]
+    description: Gray severity, resolved via config/severity_mapping.yaml.
+  message:
+    type: string
+    required: true
+    description: Human-readable one-line summary of the event.
+
+  # ------------------------------------------------------- security relevant
+  src_ip:
+    type: ip
+    required: false
+    security_relevant: true
+    description: Originating client IP address.
+  user_id:
+    type: string
+    required: false
+    security_relevant: true
+    description: Stable identifier of the acting principal (ARN, Okta user id/login, k8s username, service uid).
+  action:
+    type: string
+    required: false
+    security_relevant: true
+    description: What was attempted (API call, verb, WAF decision, application operation).
+  status:
+    type: string
+    required: false
+    security_relevant: true
+    enum: [success, failure, denied, unknown]
+    description: Outcome of the action, normalised.
+
+  # ----------------------------------------------------------------- context
+  event_type:
+    type: string
+    required: false
+    description: Vendor event type / category (e.g. user.session.start, AwsConsoleSignIn).
+  vendor_severity:
+    type: string
+    required: false
+    description: The raw vendor severity value before mapping. Kept so analysts can audit the mapping.
+  user_name:
+    type: string
+    required: false
+    description: Human-readable principal name or login.
+  user_type:
+    type: string
+    required: false
+    description: Principal type (Root, IAMUser, AssumedRole, ServiceAccount, Human).
+  user_agent:
+    type: string
+    required: false
+    description: Client user agent string.
+  dst_ip:
+    type: ip
+    required: false
+    description: Destination IP address.
+  src_port:
+    type: integer
+    required: false
+    description: Source port.
+  dst_port:
+    type: integer
+    required: false
+    description: Destination port.
+  http_method:
+    type: string
+    required: false
+    description: HTTP request method.
+  http_status:
+    type: integer
+    required: false
+    description: HTTP response status code returned to the client.
+  url_domain:
+    type: string
+    required: false
+    description: Requested hostname.
+  url_path:
+    type: string
+    required: false
+    description: Requested path (without query string).
+  url_query:
+    type: string
+    required: false
+    description: Raw query string.
+  rule_id:
+    type: string
+    required: false
+    description: ID of the vendor rule that produced the decision (WAF rule, policy id).
+  rule_name:
+    type: string
+    required: false
+    description: Name/description of the vendor rule that produced the decision.
+  request_id:
+    type: string
+    required: false
+    description: Vendor request/trace correlation id (Cloudflare RayName, CloudTrail eventID, k8s auditID, Okta uuid).
+  outcome_reason:
+    type: string
+    required: false
+    description: Vendor-supplied reason for the outcome (error code, failure reason).
+  target_name:
+    type: string
+    required: false
+    description: Object acted upon (target user, role, policy, resource name).
+  cloud_provider:
+    type: string
+    required: false
+    description: Cloud provider (aws, gcp, azure).
+  cloud_account_id:
+    type: string
+    required: false
+    description: Cloud account / subscription id.
+  cloud_region:
+    type: string
+    required: false
+    description: Cloud region.
+  k8s_namespace:
+    type: string
+    required: false
+    description: Kubernetes namespace of the object.
+  k8s_resource:
+    type: string
+    required: false
+    description: Kubernetes resource kind (pods, secrets, clusterrolebindings).
+  k8s_subresource:
+    type: string
+    required: false
+    description: Kubernetes subresource (exec, log, portforward).
+  k8s_name:
+    type: string
+    required: false
+    description: Kubernetes object name.
+
+# Passthrough namespace for everything not listed above. Never dropped.
+unmapped_prefix: "unmapped."
+
+required_fields: [timestamp, host, source, severity, message]
+security_relevant_fields: [src_ip, user_id, action, status]

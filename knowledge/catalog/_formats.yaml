@@ -1,0 +1,181 @@
+# Format defaults: field hints, status rules and gotchas that apply to every product
+# speaking a given wire format. A catalogue entry's own key_fields are tried first;
+# these are the fallback. Severity for each format lives in
+# config/severity_mapping.yaml `by_format` (invariant 7: config is the source of truth).
+
+version: 1
+
+status_map: &status_map
+  success: success
+  succeeded: success
+  successful: success
+  ok: success
+  allow: success
+  allowed: success
+  accept: success
+  accepted: success
+  pass: success
+  permit: success
+  permitted: success
+  failure: failure
+  failed: failure
+  fail: failure
+  error: failure
+  deny: denied
+  denied: denied
+  drop: denied
+  dropped: denied
+  block: denied
+  blocked: denied
+  reject: denied
+  rejected: denied
+  forbidden: denied
+
+kv_hints: &kv_hints
+  timestamp: [eventtime, timestamp, time, ts, date_time, syslog.timestamp]
+  host: [devname, hostname, host, device, dvchost, syslog.hostname]
+  src_ip: [srcip, src, src_ip, source_ip, sip, client_ip]
+  dst_ip: [dstip, dst, dst_ip, destination_ip, dip]
+  src_port: [srcport, spt, src_port, sport]
+  dst_port: [dstport, dpt, dst_port, dport]
+  user_id: [user, usr, username, user_name, srcuser, suser, uid]
+  action: [action, act, event, logdesc, msg_type, subtype]
+  event_type: [type, subtype, category, cat, logid, event_type]
+  rule_name: [policyname, rule, rule_name, policy]
+  rule_id: [policyid, rule_id, ruleid]
+  vendor_severity: [level, severity, pri, sev, syslog.severity]
+  message: [msg, message, logdesc, description]
+
+formats:
+  json:
+    field_hints:
+      timestamp: ["@timestamp", timestamp, time, eventTime, event_time, ts, published, created_at, date]
+      host: [host.name, hostname, host, observer.hostname, computer, Computer, device.hostname]
+      src_ip: [source.ip, client.ip, src_ip, srcip, sourceIPAddress, ipAddress, client_ip, remote_addr, ip]
+      dst_ip: [destination.ip, dst_ip, dstip]
+      user_id: [user.id, user.name, actor.id, userId, user_id, user, principal, actor, username]
+      user_name: [user.name, user.email, actor.email, userName, username]
+      action: [event.action, action, eventName, operation, op, event_type, activity, type]
+      event_type: [event.category, event.type, eventType, category, type]
+      user_agent: [user_agent.original, userAgent, user_agent]
+      outcome_reason: [event.reason, reason, error, errorMessage]
+      vendor_severity: [log.level, level, severity, lvl, priority]
+      message: [message, msg, description, summary]
+    status:
+      vendor_field_candidates: [event.outcome, outcome, result, status]
+      map: *status_map
+      default: unknown
+    gotchas:
+      - JSON field names differ between product versions and between export paths (API vs syslog vs file). Validate against samples from the exact path you will use.
+      - Nested arrays (targets, resources) are kept whole under unmapped.*. Map the first element explicitly (path.0.field) only if it is always the relevant one.
+      - Timestamps without an offset are treated as UTC. Confirm the product emits Z or an explicit offset.
+
+  cef:
+    field_hints:
+      timestamp: [rt, end, start, syslog.timestamp]
+      host: [dvchost, dvc, deviceHostName, syslog.hostname]
+      src_ip: [src, sourceAddress, c6a2]
+      dst_ip: [dst, destinationAddress]
+      src_port: [spt]
+      dst_port: [dpt]
+      user_id: [suser, sourceUserName, suid]
+      user_name: [suser, sourceUserName]
+      action: [act, name]
+      event_type: [cat, deviceEventCategory, deviceEventClassId]
+      target_name: [duser, fname, dhost]
+      outcome_reason: [reason]
+      url_path: [request]
+      http_method: [requestMethod]
+      user_agent: [requestClientApplication]
+      rule_name: [cs1]
+      vendor_severity: [severity]
+      message: [msg, name]
+    status:
+      vendor_field_candidates: [outcome, act]
+      map: *status_map
+      default: unknown
+    gotchas:
+      - CEF custom fields (cs1..cs6, cn1..cn3) mean whatever their csNLabel says. The parser renames them by label (VRL translate_custom_fields), so map the label, e.g. "Safe Name", never cs2.
+      - "rt (receipt time) may be epoch milliseconds or 'MMM dd yyyy HH:mm:ss' with no zone. The parser accepts both; a zoneless value is treated as UTC."
+      - CEF severity is 0-10 or Low/Medium/High/Very-High depending on the product. Check config/severity_mapping.yaml by_format.cef against your samples.
+      - Escaping matters. A literal '=' in a value must be sent as '\=', or the extension parser splits the value into a phantom key.
+
+  leef:
+    field_hints:
+      timestamp: [devTime, syslog.timestamp]
+      host: [identHostName, devName, syslog.hostname]
+      src_ip: [src, srcPreNAT]
+      dst_ip: [dst, dstPreNAT]
+      src_port: [srcPort]
+      dst_port: [dstPort]
+      user_id: [usrName, accountName, identSrc]
+      user_name: [usrName, accountName]
+      action: [action, eventId]
+      event_type: [cat, eventId]
+      vendor_severity: [sev]
+      message: [msg, eventId]
+    status:
+      vendor_field_candidates: [outcome, result, action]
+      map: *status_map
+      default: unknown
+    gotchas:
+      - devTime's format is set per product by devTimeFormat. Only ISO-8601 and epoch values parse; anything else needs a parser change.
+      - LEEF 1.0 is tab-delimited; LEEF 2.0 names its delimiter in the header. A sender that silently swaps tabs for spaces produces one giant field.
+      - Header eventId is product-specific; the catalogue entry should say which ids matter.
+
+  syslog:
+    field_hints:
+      timestamp: [syslog.timestamp]
+      host: [syslog.hostname]
+      event_type: [syslog.appname]
+      vendor_severity: [syslog.severity]
+      message: [message]
+    status: {}
+    gotchas:
+      - RFC 3164 timestamps carry no year or zone. Vector uses its own clock's year and timezone; prefer RFC 5424 or a payload timestamp.
+      - Free-text syslog messages give the parser only header fields. Users, IPs and outcomes stay inside message; ask for a structured (key=value, JSON or CEF) format if the product offers one.
+      - The syslog hostname is what the sender says it is. Behind a relay it can be the relay's name.
+
+  syslog_kv:
+    field_hints: *kv_hints
+    status:
+      vendor_field_candidates: [result, status, outcome, action]
+      map: *status_map
+      default: unknown
+    gotchas:
+      - key=value producers quote values inconsistently. Unquoted values with spaces are cut at the first space.
+      - Date and time are often split (date=, time=). Use an epoch field such as eventtime if the product has one.
+      - RFC 3164 headers carry no year; prefer the payload's own timestamp.
+
+  syslog_json:
+    field_hints:
+      timestamp: ["@timestamp", timestamp, time, syslog.timestamp]
+      host: [host, hostname, syslog.hostname]
+      src_ip: [src_ip, client_ip, ip, source.ip]
+      user_id: [user, user_id, username]
+      action: [action, event, event_type]
+      vendor_severity: [level, severity, syslog.severity]
+      message: [message, msg]
+    status:
+      vendor_field_candidates: [outcome, result, status]
+      map: *status_map
+      default: unknown
+    gotchas:
+      - JSON inside syslog is often truncated by the sender's maximum message size, which makes the line invalid JSON. Raise the limit or use TCP.
+      - Some relays escape quotes inside the message; the JSON must arrive unescaped.
+      - RFC 3164 headers carry no year; prefer the JSON's own timestamp.
+
+  syslog_cef:
+    inherit: cef
+  syslog_leef:
+    inherit: leef
+  kv:
+    field_hints: *kv_hints
+    status:
+      vendor_field_candidates: [result, status, outcome, action]
+      map: *status_map
+      default: unknown
+    gotchas:
+      - key=value producers quote values inconsistently. Unquoted values with spaces are cut at the first space.
+      - Date and time are often split; prefer an epoch field.
+      - Repeated keys on one line keep only the last value.

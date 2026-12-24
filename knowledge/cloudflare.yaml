@@ -1,0 +1,127 @@
+# Knowledge: Cloudflare (WAF / firewall events)
+# Curated by the knowledge rota. This is the moat: transport quirks, auth
+# provisioning steps and starter detections that generic tooling does not know.
+
+family: cloudflare
+display_name: Cloudflare WAF / Firewall Events
+default_parser_template: vector_vrl
+
+transport_options:
+  - name: logpush_s3
+    description: Logpush job pushes gzipped NDJSON batches of the firewall_events dataset to an S3 bucket; SIEM ingests via S3 + SQS notifications.
+    preferred: true
+  - name: logpush_http
+    description: Logpush job POSTs NDJSON batches to an HTTPS endpoint (Vector http_server source).
+    preferred: false
+  - name: graphql_analytics_api
+    description: Pull firewallEventsAdaptive via GraphQL. Sampled and rate-limited; use only for backfill, never as the primary feed.
+    preferred: false
+
+auth_methods:
+  - name: cloudflare_api_token_scoped_logpush
+    description: Account-scoped API token with "Logs Edit" + "Zone Read" used ONLY to create the Logpush job. The job itself then pushes; the SIEM holds no Cloudflare credential.
+    durable_credential_in_siem: false
+    human_steps:
+      - Platform-edge creates a scoped API token (Logs:Edit, Zone:Read) for the target zone, valid for 1 hour.
+      - Create the destination bucket with a bucket policy allowing Cloudflare's Logpush principal to PutObject only.
+      - Create the Logpush job for dataset firewall_events with fields listed in sample_schema and timestamp_format=rfc3339.
+      - Complete the ownership challenge (Cloudflare writes a challenge file to the bucket; paste it back into the job).
+      - Revoke the API token once the job is enabled.
+
+expected_event_types:
+  - firewall_event
+
+sample_schema:
+  Datetime: { type: string, description: "Event time; RFC3339 when timestamp_format=rfc3339, else unix nanos" }
+  Action: { type: string, description: "WAF decision: block, managed_challenge, challenge, js_challenge, jschallenge (legacy), log, allow, skip, bypass" }
+  ClientIP: { type: ip }
+  ClientRequestHost: { type: string }
+  ClientRequestMethod: { type: string }
+  ClientRequestPath: { type: string }
+  ClientRequestQuery: { type: string }
+  ClientRequestUserAgent: { type: string }
+  EdgeResponseStatus: { type: integer }
+  RayName: { type: string, description: "Request id; correlates with HTTP requests dataset" }
+  RuleID: { type: string }
+  Description: { type: string, description: "Rule description; empty for some custom rules" }
+  Source: { type: string, description: "Product that made the decision: firewallManaged, firewallCustom, rateLimit, bic, securityLevel" }
+
+# Gray field -> ordered list of candidate vendor paths (first present wins).
+field_hints:
+  timestamp: [Datetime]
+  host: [ClientRequestHost]
+  src_ip: [ClientIP]
+  action: [Action]
+  http_method: [ClientRequestMethod]
+  http_status: [EdgeResponseStatus]
+  url_domain: [ClientRequestHost]
+  url_path: [ClientRequestPath]
+  url_query: [ClientRequestQuery]
+  user_agent: [ClientRequestUserAgent]
+  rule_id: [RuleID]
+  rule_name: [Description]
+  request_id: [RayName]
+  event_type: [Source]
+  vendor_severity: [Action]
+
+status_rules:
+  vendor_field: Action
+  map:
+    block: denied
+    managed_challenge: denied
+    challenge: denied
+    js_challenge: denied
+    jschallenge: denied
+    allow: success
+    log: success
+    skip: success
+    bypass: success
+
+message_template: "{Action} {ClientRequestMethod} {ClientRequestHost}{ClientRequestPath} from {ClientIP} ({Source}: {Description})"
+
+known_gotchas:
+  - Datetime format depends on the Logpush job's timestamp_format option (rfc3339, unix, unixnano). The parser must accept all three; jobs created via API default to unixnano.
+  - Action vocabulary drifted over time ("jschallenge" legacy vs "js_challenge"; "skip" from skip rules). Unknown actions must hit the default severity and be listed, not dropped.
+  - Logpush delivers in batches (typically 30s-5min); short silence windows false-alarm. Silence window must exceed the batch interval.
+  - firewall_events contains only requests a security product acted on or logged; allowed traffic with no rule match is NOT present. Do not use this dataset for request-volume baselines.
+  - Description is empty for many custom rules; detections must not rely on it alone for custom-rule matches.
+  - ClientIP is the true client only if the zone is not behind another proxy; for Spectrum/CDN-in-front setups check ClientIPClass and X-Forwarded-For.
+
+recommended_starter_detections:
+  - id: cf_waf_sqli_blocked
+    title: Cloudflare WAF blocked SQL injection attempt
+    description: A managed WAF rule blocked a request whose rule description indicates SQL injection. Indicates active probing of an application endpoint.
+    level: high
+    tags: [attack.initial_access, attack.t1190]
+    detection:
+      selection:
+        action: block
+        rule_name|contains: SQLi
+      condition: selection
+    falsepositives: [Security scanners run by the AppSec team from known IPs]
+  - id: cf_admin_path_challenged
+    title: Admin path request challenged or blocked at the edge
+    description: A request to an /admin path was blocked or challenged, typically by the non-office-IP custom rule. Repeated hits indicate credential-stuffing against the admin panel.
+    level: medium
+    tags: [attack.credential_access, attack.t1110]
+    detection:
+      selection:
+        url_path|startswith: /admin
+        action: [block, managed_challenge, challenge, js_challenge]
+      condition: selection
+    falsepositives: [Staff working remotely without VPN]
+  - id: cf_attack_logged_not_blocked
+    title: Attack signature matched but only logged
+    description: A managed attack rule (XSS/SQLi/RCE) matched in log-only mode, so the request reached origin. Either the rule should be moved to block, or origin must be checked.
+    level: medium
+    tags: [attack.initial_access, attack.t1190]
+    detection:
+      selection:
+        action: log
+        event_type: firewallManaged
+      condition: selection
+    falsepositives: [Rules intentionally in log mode during tuning]
+
+health_defaults:
+  expected_events_per_min: 120
+  silence_window_min: 15

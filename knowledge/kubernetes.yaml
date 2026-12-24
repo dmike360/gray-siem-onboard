@@ -1,0 +1,125 @@
+# Knowledge: Kubernetes API server audit logs (EKS and self-managed)
+
+family: kubernetes
+display_name: Kubernetes Audit
+default_parser_template: vector_vrl
+
+transport_options:
+  - name: eks_cloudwatch_logs
+    description: EKS control-plane logging (audit) to CloudWatch Logs, subscription filter -> Firehose -> SIEM. The only option on EKS (no apiserver flags).
+    preferred: true
+  - name: audit_webhook
+    description: Self-managed clusters - apiserver --audit-webhook-config-file posting batches to a Vector http_server source over mTLS.
+    preferred: false
+  - name: file_tail
+    description: Self-managed clusters - apiserver --audit-log-path on control-plane nodes, tailed by a Vector DaemonSet.
+    preferred: false
+
+auth_methods:
+  - name: cluster_audit_webhook_mtls
+    description: For webhooks, the apiserver authenticates to the receiver with a client certificate issued by the internal CA. For EKS, reuse the aws cross-account read role on the CloudWatch log group.
+    durable_credential_in_siem: false
+    human_steps:
+      - Platform-k8s enables the "audit" control-plane log type on the EKS cluster (eksctl utils update-cluster-logging or console).
+      - Confirm the audit policy logs at least Metadata for all resources and RequestResponse is NOT enabled for secrets.
+      - Create a CloudWatch subscription filter on /aws/eks/<cluster>/cluster for log stream prefix kube-apiserver-audit.
+      - Grant the SIEM reader role logs:FilterLogEvents/GetLogEvents on that log group (or point Firehose at the SIEM).
+
+expected_event_types:
+  - audit.k8s.io/v1.Event
+
+sample_schema:
+  kind: { type: string }
+  apiVersion: { type: string }
+  level: { type: string, description: "Audit DEPTH (None/Metadata/Request/RequestResponse), not severity" }
+  auditID: { type: string }
+  stage: { type: string, description: "RequestReceived, ResponseStarted, ResponseComplete, Panic" }
+  requestURI: { type: string }
+  verb: { type: string }
+  user: { type: object, description: "username, uid, groups" }
+  impersonatedUser: { type: object }
+  sourceIPs: { type: array }
+  userAgent: { type: string }
+  objectRef: { type: object, description: "resource, namespace, name, subresource, apiGroup" }
+  responseStatus: { type: object, description: "code, reason" }
+  requestReceivedTimestamp: { type: string, description: "RFC3339 with microseconds" }
+  stageTimestamp: { type: string }
+
+field_hints:
+  timestamp: [requestReceivedTimestamp, stageTimestamp]
+  # Audit events carry no host. Use env_catalog static_fields.host (cluster name).
+  host: [static:host]
+  src_ip: [sourceIPs.0]
+  user_id: [user.username]
+  action: [verb]
+  user_agent: [userAgent]
+  request_id: [auditID]
+  http_status: [responseStatus.code]
+  outcome_reason: [responseStatus.reason]
+  k8s_namespace: [objectRef.namespace]
+  k8s_resource: [objectRef.resource]
+  k8s_subresource: [objectRef.subresource]
+  k8s_name: [objectRef.name]
+  event_type: [stage]
+  vendor_severity: [verb]
+
+status_rules:
+  rules:
+    - when: { field: responseStatus.code, in: [401, 403] }
+      status: denied
+    - when: { field: responseStatus.code, gte: 400 }
+      status: failure
+    - when: { field: responseStatus.code, exists: true }
+      status: success
+  default: unknown
+
+message_template: "{verb} {objectRef.resource}/{objectRef.subresource} {objectRef.namespace}/{objectRef.name} by {user.username} -> {responseStatus.code}"
+
+known_gotchas:
+  - "`level` is the audit policy depth (Metadata/Request/RequestResponse), NOT a severity. Mapping it to severity is a common and misleading mistake; map the verb instead."
+  - Each request can produce up to four events (one per stage). Filter to stage=ResponseComplete at ingest or counts and detections double-fire.
+  - Audit events have no host field. The cluster name must be injected (env_catalog static_fields.host) or cross-cluster events become indistinguishable.
+  - sourceIPs is an array; the first element is the client, later elements are proxies. On EKS, in-cluster calls show node or pod IPs.
+  - kubectl exec is verb=create on subresource=exec (pods/exec), not a distinct verb. Detections must match the subresource.
+  - "Service-account usernames are system:serviceaccount:<ns>:<name>; humans are IAM-mapped names. Detections that target humans must exclude the system: prefix."
+
+recommended_starter_detections:
+  - id: k8s_pod_exec
+    title: Interactive exec into a pod
+    description: A principal exec'd into a running pod. In production namespaces this bypasses the deploy pipeline and should be rare and ticketed.
+    level: medium
+    tags: [attack.execution, attack.t1609]
+    detection:
+      selection:
+        k8s_resource: pods
+        k8s_subresource: exec
+        action: create
+      condition: selection
+    falsepositives: [On-call debugging under an incident ticket]
+  - id: k8s_secret_read_by_human
+    title: Kubernetes secret read by a non-service-account principal
+    description: A human (non system:) principal read or listed secrets. Workloads read secrets via service accounts; humans should not.
+    level: high
+    tags: [attack.credential_access, attack.t1552.007]
+    detection:
+      selection:
+        k8s_resource: secrets
+        action: [get, list]
+      filter_system:
+        user_id|startswith: "system:"
+      condition: selection and not filter_system
+    falsepositives: [Break-glass access during incidents]
+  - id: k8s_anonymous_request
+    title: Anonymous request to the Kubernetes API
+    description: The API server received a request as system:anonymous. Indicates an exposed endpoint being probed or misconfigured anonymous auth.
+    level: high
+    tags: [attack.discovery, attack.t1613]
+    detection:
+      selection:
+        user_id: "system:anonymous"
+      condition: selection
+    falsepositives: [Health checks against /healthz if anonymous auth is enabled for them]
+
+health_defaults:
+  expected_events_per_min: 300
+  silence_window_min: 10

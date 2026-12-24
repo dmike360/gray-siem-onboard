@@ -1,0 +1,13 @@
+# Generated integrations are reviewed via PR, not committed from the working tree
+output/*
+!output/.gitkeep
+
+# Audit log and runtime data
+data/*
+!data/.gitkeep
+
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/

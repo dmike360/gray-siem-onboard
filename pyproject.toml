@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gray-siem-onboard"
+version = "0.1.0"
+description = "AI-assisted SIEM log-onboarding agent. Produces PR-shaped integrations, never deployments."
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+    "jinja2>=3.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = ["agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# anyio's globally-installed pytest plugin is unused here and emits a deprecation warning
+addopts = "-q -p no:anyio"

@@ -1,0 +1,189 @@
+# Vendor severity -> Gray severity.
+#
+# Resolution order for a source:
+#   1. by_source.<source_name>
+#   2. by_family.<family>   (registry family, then the knowledge family it resolved to)
+#   3. by_format.<raw_format>  (wire format; covers catalogue products with no family block)
+#   4. global `default`
+#
+# Each block names the vendor field that carries severity (dotted path into the
+# raw event) and a case-insensitive value map. A vendor value with no entry gets
+# the block's `default` (or the global default) AND is listed in
+# validation_report.md as "unmapped severity — default applied". Values are never
+# silently dropped.
+#
+# Many sources have no native severity (CloudTrail, k8s audit). For those we map
+# the action/verb, which is a policy decision — review it.
+
+version: 1
+
+gray_levels:
+  informational: 0
+  low: 1
+  medium: 2
+  high: 3
+  critical: 4
+
+# Unknown severities default to medium, not informational: an unmapped value
+# should be visible in the SOC queue until someone reviews the mapping.
+default: medium
+
+by_source:
+  cloudflare_waf:
+    vendor_field: Action
+    note: Cloudflare firewall events carry no severity; the WAF decision is the signal.
+    map:
+      block: high
+      managed_challenge: medium
+      challenge: medium
+      js_challenge: medium
+      log: low
+      allow: informational
+      bypass: low
+
+  aws_cloudtrail:
+    vendor_field: eventName
+    note: CloudTrail has no severity. Sensitive API names are mapped; everything else falls to the source default and is listed for review.
+    default: informational
+    map:
+      ConsoleLogin: low
+      StopLogging: critical
+      DeleteTrail: critical
+      UpdateTrail: high
+      PutEventSelectors: high
+      CreateAccessKey: medium
+      AttachUserPolicy: high
+      AttachRolePolicy: high
+      PutBucketPolicy: medium
+      DeleteBucketPolicy: high
+      CreateUser: medium
+      AssumeRole: informational
+
+  kubernetes_audit:
+    vendor_field: verb
+    note: Audit `level` (Metadata/Request/RequestResponse) is a logging depth, NOT a severity. The verb is mapped instead.
+    map:
+      get: informational
+      list: informational
+      watch: informational
+      create: low
+      update: low
+      patch: low
+      delete: medium
+      impersonate: high
+      escalate: high
+      bind: high
+
+  okta_system_log:
+    vendor_field: severity
+    map:
+      DEBUG: informational
+      INFO: informational
+      WARN: medium
+      ERROR: high
+
+by_family:
+  generic_jsonl:
+    # Custom Gray services. Field name varies; the parser resolves the first of
+    # these that exists on the event.
+    vendor_field_candidates: [severity, level, lvl, log_level]
+    map:
+      trace: informational
+      debug: informational
+      info: informational
+      warn: medium
+      warning: medium
+      error: high
+      fatal: critical
+      critical: critical
+
+  web_app_security:
+    vendor_field_candidates: [level, severity, log_level]
+    map:
+      debug: informational
+      info: informational
+      warning: medium
+      warn: medium
+      error: high
+      critical: critical
+
+  identity_okta_entra:
+    vendor_field: severity
+    map:
+      DEBUG: informational
+      INFO: informational
+      WARN: medium
+      ERROR: high
+      # Entra ID riskLevelDuringSignIn
+      none: informational
+      low: low
+      medium: medium
+      high: high
+
+  payment_providers:
+    vendor_field: event
+    default: low
+    map:
+      charge.success: informational
+      charge.failed: low
+      transfer.success: informational
+      transfer.failed: medium
+      transfer.reversed: medium
+      refund.processed: low
+      charge.dispute.create: high
+
+# Wire-format defaults, for catalogue products (knowledge/catalog/) and any source whose
+# family has no block above. Review per product: vendors use these scales differently.
+by_format:
+  cef: &cef_severity
+    # CEF header severity: 0-10, or Low/Medium/High/Very-High.
+    vendor_field_candidates: [severity]
+    map: &cef_map
+      "0": informational
+      "1": low
+      "2": low
+      "3": low
+      "4": medium
+      "5": medium
+      "6": medium
+      "7": high
+      "8": high
+      "9": critical
+      "10": critical
+      unknown: medium
+      low: low
+      medium: medium
+      high: high
+      very-high: critical
+  syslog_cef: *cef_severity
+  leef: &leef_severity
+    # LEEF sev: 1-10.
+    vendor_field_candidates: [sev, severity]
+    map: *cef_map
+  syslog_leef: *leef_severity
+  syslog: &syslog_severity
+    # Syslog PRI severity names, as Vector's parse_syslog returns them.
+    vendor_field_candidates: [syslog.severity]
+    map: &syslog_map
+      emerg: critical
+      emergency: critical
+      alert: critical
+      crit: high
+      critical: high
+      err: medium
+      error: medium
+      warning: low
+      warn: low
+      notice: low
+      info: informational
+      information: informational
+      debug: informational
+  syslog_kv:
+    vendor_field_candidates: [level, severity, pri, syslog.severity]
+    map: *syslog_map
+  syslog_json:
+    vendor_field_candidates: [level, severity, syslog.severity]
+    map: *syslog_map
+  kv:
+    vendor_field_candidates: [level, severity, pri]
+    map: *syslog_map

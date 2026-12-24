@@ -1,0 +1,92 @@
+# Knowledge: payment providers (Paystack, Flutterwave) - webhook event feeds
+
+family: payment_providers
+display_name: Payment Providers (Paystack / Flutterwave webhooks)
+default_parser_template: vector_vrl
+
+transport_options:
+  - name: webhook_https
+    description: Provider POSTs JSON events to the payments gateway's webhook receiver; the receiver verifies the signature, then forwards the verified event (minus signature header) to Vector over the internal network.
+    preferred: true
+  - name: provider_events_api_poll
+    description: Reconciliation pull of transactions/transfers via the provider REST API. For backfill and reconciliation only, never the live feed.
+    preferred: false
+
+auth_methods:
+  - name: hmac_sha512_webhook_signature
+    description: Paystack signs the body with HMAC-SHA512 using the account secret key (x-paystack-signature). Flutterwave uses a static verif-hash header. Verification happens in the payments gateway, which already holds the key; the SIEM and this agent never see it.
+    durable_credential_in_siem: false
+    human_steps:
+      - Payments-eng confirms the webhook receiver verifies signatures and rejects unsigned/invalid requests before forwarding anything.
+      - Payments-eng adds a forwarder from the receiver to the Vector aggregator that strips signature headers and masks card/account numbers.
+      - Security captures 5+ sanitised test-mode events as fixtures/<source>_sample.jsonl and adds them to the registry entry.
+      - Allowlist provider egress IPs at the receiver (Paystack publishes a fixed list).
+
+expected_event_types:
+  - charge.success
+  - charge.failed
+  - transfer.success
+  - transfer.failed
+  - transfer.reversed
+  - refund.processed
+  - charge.dispute.create
+
+sample_schema:
+  event: { type: string, description: "Event name, e.g. charge.success" }
+  data: { type: object, description: "id, reference, amount (kobo), currency, status, customer.email, authorization (masked), ip_address, paid_at, created_at" }
+
+field_hints:
+  timestamp: [data.paid_at, data.created_at, data.createdAt]
+  host: [static:host]
+  src_ip: [data.ip_address]
+  user_id: [data.customer.customer_code, data.customer.email]
+  action: [event]
+  event_type: [event]
+  request_id: [data.reference, data.id]
+  outcome_reason: [data.gateway_response]
+  vendor_severity: [event]
+
+status_rules:
+  vendor_field: data.status
+  map:
+    success: success
+    successful: success
+    failed: failure
+    reversed: failure
+    abandoned: failure
+  default: unknown
+
+message_template: "{event} ref={data.reference} status={data.status}"
+
+known_gotchas:
+  - Amounts are in the minor unit (kobo for NGN). A detection threshold of 1,000,000 means NGN 10,000, not NGN 1M.
+  - Providers retry webhooks on non-2xx for up to 72h; the same data.reference can arrive many times. Dedupe on (event, data.reference) or counts inflate.
+  - Test-mode and live-mode events share the same shape. The receiver must tag mode, and test events must never land in the production index.
+  - Payloads include customer PII (email, phone, last4). Mask at the receiver; the parser must not lift these into mapped fields beyond user_id.
+  - Webhook silence is normal at night for low-volume merchants; silence windows must be set per business hours, not a flat default.
+
+recommended_starter_detections:
+  - id: payment_dispute_opened
+    title: Payment dispute (chargeback) opened
+    description: A customer opened a dispute. Clusters of disputes indicate card-testing or a compromised merchant flow.
+    level: medium
+    tags: [fraud.chargeback]
+    detection:
+      selection:
+        action: charge.dispute.create
+      condition: selection
+    falsepositives: [Legitimate customer disputes]
+  - id: payment_transfer_failed_or_reversed
+    title: Outbound transfer failed or reversed
+    description: A payout transfer failed or was reversed. Bursts indicate beneficiary-account abuse or a misconfigured payout batch.
+    level: medium
+    tags: [fraud.payout]
+    detection:
+      selection:
+        action: [transfer.failed, transfer.reversed]
+      condition: selection
+    falsepositives: [Beneficiary bank outages]
+
+health_defaults:
+  expected_events_per_min: 10
+  silence_window_min: 60

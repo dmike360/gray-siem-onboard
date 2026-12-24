@@ -1,0 +1,11 @@
+{#- ossec.conf <localfile> block. Context: agent/wazuh_gen.py::gen_wazuh. -#}
+<!--
+  Add inside <ossec_config> in /var/ossec/etc/ossec.conf on the Wazuh agent that runs on the
+  same host as Vector, then restart the agent (systemctl restart wazuh-agent).
+  The file contains Gray-normalised JSON written by wazuh/vector.toml, one event per line.
+-->
+<localfile>
+  <log_format>json</log_format>
+  <location>{{ log_path }}</location>
+  <label key="gray_source">{{ source.name }}</label>
+</localfile>

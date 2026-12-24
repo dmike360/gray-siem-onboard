@@ -1,0 +1,611 @@
+# Transport playbooks: how logs get from a product to the Wazuh SIEM.
+#
+# Every catalogue product lists transports by id. The integration guide combines the
+# product's own setup steps with the playbook for the chosen transport. Placeholders in
+# {braces} are filled from config/env_catalog.yaml `sources.<name>.transport_params`
+# (or the playbook `defaults`); anything unfilled is shown as <name> and listed as
+# "to decide" in the guide.
+#
+# kind:
+#   vector_*  -> the normalised path this agent generates (Vector + parser.vrl -> Gray JSON -> Wazuh agent)
+#   native    -> Wazuh collects and decodes it itself (agent, remote syslog or a Wazuh module);
+#                the guide recommends it when the product has native Wazuh support.
+#
+# Never put secrets here. Steps that need a credential say where it lives (secret store,
+# instance role, workload identity); the agent never sees it.
+
+version: 1
+
+transports:
+  syslog_tls:
+    title: Syslog over TLS
+    kind: vector_syslog
+    defaults: {port: 6514, protocol: tcp}
+    vector_source: {type: socket, mode: tcp, address: "0.0.0.0:{port}", tls.enabled: true,
+                    tls.crt_file: "/etc/vector/tls/collector.crt", tls.key_file: "/etc/vector/tls/collector.key"}
+    auth:
+      name: syslog_tls_server_cert
+      description: The collector presents a TLS certificate from the internal CA. No credential is held by the SIEM; access is restricted by network ACL.
+      human_steps:
+        - Platform issues a TLS server certificate for {collector} from the internal CA. The private key stays in the platform secret store and is deployed to the path in vector.toml.
+        - The source admin imports the internal CA chain into {product} so it trusts the collector.
+        - Network team allows TCP {port} from the {product} hosts to {collector} only.
+    network:
+      - Allow TCP {port} from the {product} hosts to {collector} (network ACL and host firewall). Nothing else should be able to send to this port.
+    collector:
+      - Install the TLS certificate and key at the paths named in wazuh/vector.toml (key readable by the vector user only).
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector. Vector now listens on {port}/tcp with TLS.
+    verify:
+      - "sudo ss -ltnp | grep ':{port}'     # Vector is listening"
+      - "sudo tcpdump -ni any tcp port {port} -c 5     # the source is connecting"
+      - "openssl s_client -connect {collector}:{port} -CAfile <internal-ca.pem> </dev/null     # certificate chain is valid"
+      - "tail -n 5 {normalized_log}     # normalised Gray events are being written"
+    gotchas:
+      - Many appliances only trust a CA you upload to them. A TLS handshake failure on the source side almost always means the internal CA chain is missing there.
+      - Do not use 1514/1515 (Wazuh agent traffic and enrollment) or 514 (usually taken by rsyslog or Wazuh remote syslog) for the Vector listener.
+      - Vector's socket source expects newline-delimited messages. If the sender uses RFC 6587 octet-counting framing, switch the sender to newline framing or use Vector's syslog source.
+
+  syslog_tcp:
+    title: Syslog over TCP (plaintext)
+    kind: vector_syslog
+    defaults: {port: 5514, protocol: tcp}
+    vector_source: {type: socket, mode: tcp, address: "0.0.0.0:{port}"}
+    auth:
+      name: syslog_network_acl
+      description: Plaintext syslog, restricted by network ACL. Use only on a trusted management network; prefer syslog_tls.
+      human_steps:
+        - Security accepts plaintext transport for this source on the management network (record the decision in the PR).
+        - Network team allows TCP {port} from the {product} hosts to {collector} only.
+    network:
+      - Allow TCP {port} from the {product} hosts to {collector} only.
+    collector:
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "sudo ss -ltnp | grep ':{port}'"
+      - "sudo tcpdump -nAi any tcp port {port} -c 3     # raw lines visible (plaintext)"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Plaintext syslog exposes usernames and IPs on the wire. Keep it on a management VLAN or move to TLS.
+      - Do not use 1514/1515 or 514 for the Vector listener.
+      - Octet-counted framing (RFC 6587) arrives as one long line. Configure the sender for newline framing.
+
+  syslog_udp:
+    title: Syslog over UDP
+    kind: vector_syslog
+    defaults: {port: 5514, protocol: udp}
+    vector_source: {type: socket, mode: udp, address: "0.0.0.0:{port}"}
+    auth:
+      name: syslog_network_acl
+      description: Plaintext UDP syslog, restricted by network ACL. Only for devices that cannot send TCP.
+      human_steps:
+        - Security accepts UDP (lossy, plaintext) for this device class, recorded in the PR.
+        - Network team allows UDP {port} from the {product} hosts to {collector} only.
+    network:
+      - Allow UDP {port} from the {product} hosts to {collector} only.
+    collector:
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "sudo ss -lunp | grep ':{port}'"
+      - "sudo tcpdump -nAi any udp port {port} -c 3"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - UDP drops messages silently under load. The health spec's silence alert will not notice partial loss; compare device counters with SIEM counts after a week.
+      - Long messages are truncated (often at 1024 or 2048 bytes by the sender). CEF extensions at the end of the line are the first casualty.
+      - Do not use 514 if rsyslog or Wazuh remote syslog already listens there.
+
+  file_tail:
+    title: Local log file tailed by Vector
+    aliases: [vector_file_tail]
+    kind: vector_file
+    defaults: {}
+    vector_source: {type: file, include: ["{location}"], read_from: end}
+    auth:
+      name: none_local_agent
+      description: Local file tail needs no credential. Vector and the Wazuh agent on the host use node identity.
+      human_steps:
+        - The service owner confirms the log path, rotation scheme and that the log holds no secrets or full PII.
+        - Platform installs Vector and the Wazuh agent on the host (or confirms they are present).
+    network: []
+    collector:
+      - Make the log readable by the vector user (group membership, not chmod 644 on a sensitive log).
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "sudo -u vector head -n 1 {location}     # vector can read the file"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Log rotation by copytruncate can lose lines; prefer create-style rotation.
+      - read_from = end skips history. For a one-off backfill, run Vector once with read_from = beginning on a copy.
+      - Multi-line entries (stack traces) need a multiline config on the file source or they become many events.
+
+  vendor_connector:
+    title: Vendor-supplied connector writing a local file
+    kind: vector_file
+    defaults: {}
+    vector_source: {type: file, include: ["{location}"], read_from: end}
+    auth:
+      name: vendor_connector_api_client
+      description: The vendor's SIEM connector authenticates to the vendor API with its own client credential, held by the connector host's secret store. The SIEM and this agent never see it.
+      human_steps:
+        - The source admin creates an API client for the connector with read-only, event-streaming scope, and records the owner and rotation date.
+        - Platform stores the client secret in the secret store and injects it into the connector at start; it is never in a repo or config file.
+        - Platform installs the connector on the collector host and points its output at {location}.
+    network:
+      - Allow HTTPS (443) egress from {collector} to the vendor's API endpoints only.
+    collector:
+      - Install and start the vendor connector; confirm it writes events to {location}.
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "tail -n 3 {location}     # connector output"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Connectors keep a checkpoint/offset file. Back it up; losing it either replays history or skips a gap.
+      - Vendor API rate limits throttle the connector during incident spikes, which is exactly when you need the data. Watch connector logs for 429s.
+      - Connector upgrades sometimes change the output format (field names, CEF mapping). Re-run validation after every upgrade.
+
+  http_push:
+    title: HTTPS push (webhook / log stream) into Vector
+    kind: vector_http
+    defaults: {port: 8443}
+    vector_source: {type: http_server, address: "0.0.0.0:{port}", framing.method: newline_delimited,
+                    tls.enabled: true, tls.crt_file: "/etc/vector/tls/collector.crt", tls.key_file: "/etc/vector/tls/collector.key"}
+    auth:
+      name: http_push_short_lived_token
+      description: The sender authenticates with a short-lived token or a verified signature header. Never a static shared secret in config.
+      human_steps:
+        - Platform exposes {collector}:{port} through the ingress or reverse proxy that terminates and checks authentication (token or vendor signature).
+        - The source admin configures the log stream / webhook to https://{collector}:{port}/ with the auth method the proxy expects.
+    network:
+      - Allow HTTPS {port} into {collector} from the vendor's published egress ranges only.
+    collector:
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "sudo ss -ltnp | grep ':{port}'"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Many vendors batch events into one JSON array per request. Split the array before parser.vrl (unnest), or each request becomes one event.
+      - Vendors retry on any non-2xx, so an outage on your side replays duplicates. De-duplicate on the vendor event id downstream.
+      - Webhook signatures are computed over the raw body. Verify them before any re-encoding.
+
+  api_poll:
+    title: Poll the vendor API
+    kind: vector_api
+    defaults: {}
+    vector_source: {type: http_client, endpoint: "{endpoint}", scrape_interval_secs: 60}
+    auth:
+      name: api_poll_short_lived_token
+      description: The poller fetches a short-lived token from the vendor (OAuth client credentials) at run time. The client secret lives in the secret store, never in config.
+      human_steps:
+        - The source admin creates a read-only API client scoped to audit/event logs only.
+        - Platform stores the client secret in the secret store; the poller fetches an access token at start and refreshes it before expiry.
+        - Security reviews the API scope before go-live.
+    network:
+      - Allow HTTPS (443) egress from {collector} to the vendor API only.
+    collector:
+      - "Prefer a native Wazuh module or the vendor connector if one exists for this product. Vector's http_client source cannot do OAuth refresh or cursor pagination on its own, so the generated source block is a placeholder."
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ once the poller is in place.
+    verify:
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Audit APIs paginate with cursors; a poller without a stored cursor re-reads or skips events after a restart.
+      - Most audit APIs lag minutes behind real time. Set the health silence window above the vendor's documented delay.
+      - API responses are JSON arrays; split them into one event per line before parsing.
+
+  s3_sqs:
+    title: Cloud bucket with SQS notifications
+    kind: vector_s3
+    defaults: {}
+    vector_source: {type: aws_s3, region: "{region}", sqs.queue_url: "{queue_url}"}
+    auth:
+      name: instance_role_read_only
+      description: Vector runs with an IAM role (instance profile or IRSA) that can read the bucket and the queue only. No access keys.
+      human_steps:
+        - Platform creates an SQS queue and S3 event notification for the log bucket/prefix.
+        - Platform grants the collector's IAM role s3:GetObject on the prefix and sqs:ReceiveMessage/DeleteMessage on the queue only.
+    network:
+      - Allow HTTPS egress from {collector} to S3 and SQS (or use VPC endpoints).
+    collector:
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "aws sqs get-queue-attributes --queue-url <queue-url> --attribute-names ApproximateNumberOfMessages     # queue drains"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Objects are often gzip'd JSON with a top-level Records array; split the array before parsing.
+      - Without a dead-letter queue, a poison object blocks nothing but is silently retried forever. Add a DLQ and alert on it.
+      - Delivery to S3 lags by minutes. Set the silence window accordingly.
+
+  azure_eventhub:
+    title: Azure Event Hub (Kafka endpoint)
+    kind: vector_kafka
+    defaults: {}
+    vector_source: {type: kafka, bootstrap_servers: "{eventhub_namespace}.servicebus.windows.net:9093", group_id: "gray-{source}",
+                    topics: ["{eventhub_name}"], sasl.enabled: true, sasl.mechanism: PLAIN, tls.enabled: true}
+    auth:
+      name: eventhub_listen_policy
+      description: A Listen-only shared access policy on the hub. The connection string is a credential, so it lives in the secret store and is injected into Vector at start.
+      human_steps:
+        - The Azure admin creates diagnostic settings that stream the logs to an Event Hub, plus a dedicated consumer group for the SIEM.
+        - The Azure admin creates a Listen-only access policy; platform stores its connection string in the secret store.
+        - Platform injects it as VECTOR_SASL_PASSWORD (never in vector.toml) and sets sasl.username = "$ConnectionString".
+    network:
+      - Allow TCP 9093 egress from {collector} to the Event Hubs namespace.
+    collector:
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - 'Azure diagnostic events arrive wrapped as {"records": [...]}; split the records array before parsing.'
+      - Event Hubs keeps data for 1 to 7 days by tier. A collector outage longer than that loses data.
+      - Use a dedicated consumer group; sharing $Default with another reader splits the events between you.
+
+  gcp_pubsub:
+    title: Google Cloud Pub/Sub subscription
+    kind: vector_pubsub
+    defaults: {}
+    vector_source: {type: gcp_pubsub, project: "{gcp_project}", subscription: "{gcp_subscription}"}
+    auth:
+      name: gcp_workload_identity
+      description: Vector runs as a service account with roles/pubsub.subscriber on one subscription, via workload identity. No key files.
+      human_steps:
+        - The GCP admin creates a log sink (Cloud Logging -> Pub/Sub topic) with a filter for this source, and a subscription for the SIEM.
+        - Platform binds the collector's service account to roles/pubsub.subscriber on that subscription only.
+    network:
+      - Allow HTTPS egress from {collector} to pubsub.googleapis.com.
+    collector:
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "gcloud pubsub subscriptions describe <subscription>     # backlog shrinking"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - The sink filter decides what you get. An over-broad filter (everything) multiplies volume and cost.
+      - Unacked messages are redelivered, so a crash loop causes duplicates.
+      - Subscriptions expire after 31 days without activity unless expiration is disabled.
+
+  kafka:
+    title: Kafka topic
+    kind: vector_kafka
+    defaults: {}
+    vector_source: {type: kafka, bootstrap_servers: "{kafka_brokers}", group_id: "gray-{source}", topics: ["{kafka_topic}"]}
+    auth:
+      name: kafka_sasl_or_mtls
+      description: A read-only Kafka principal (mTLS or SASL/SCRAM). Credentials or keys come from the secret store at start.
+      human_steps:
+        - The Kafka admin grants the SIEM principal READ on the topic and its consumer group only.
+        - Platform stores the client key/password in the secret store.
+    network:
+      - Allow the broker port from {collector} to the Kafka brokers.
+    collector:
+      - Deploy parser.vrl and wazuh/vector.toml to {vector_dir}/{source}/ and reload Vector.
+    verify:
+      - "kafka-consumer-groups.sh --bootstrap-server <broker> --describe --group gray-{source}     # lag stays low"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Consumer lag is your real health signal; alert on it as well as on silence.
+      - Topic retention bounds how long the collector can be down.
+      - Producers that change serialisation (Avro, Protobuf) will break JSON parsing; agree on JSON for the SIEM topic.
+
+  kubernetes_logs:
+    title: Kubernetes container logs
+    kind: vector_k8s
+    defaults: {}
+    vector_source: {type: kubernetes_logs, extra_label_selector: "app={source}"}
+    auth:
+      name: none_local_agent
+      description: Vector runs as a DaemonSet with read access to node log files; no application credential.
+      human_steps:
+        - Platform deploys Vector as a DaemonSet (or adds this selector to the existing one).
+        - The service owner confirms the container writes its security events to stdout as one JSON object per line.
+    network: []
+    collector:
+      - Add the generated source and transforms to the Vector DaemonSet config and roll it out.
+    verify:
+      - "kubectl logs -n <vector-namespace> ds/vector | tail"
+      - "tail -n 5 {normalized_log}"
+    gotchas:
+      - Container runtimes split lines over 16KB into several log records.
+      - Pods that log to files inside the container are invisible to kubernetes_logs.
+      - The label selector must match the pod labels exactly, or Vector reads nothing and reports no error.
+
+  wazuh_agent_eventchannel:
+    title: Wazuh agent, Windows Event Channel (native)
+    kind: native
+    defaults: {channel: Security}
+    wazuh_snippet: |
+      <localfile>
+        <location>{channel}</location>
+        <log_format>eventchannel</log_format>
+      </localfile>
+    auth:
+      name: none_local_agent
+      description: The Wazuh agent on the Windows host reads the channel locally with its service identity.
+      human_steps:
+        - Platform installs the Wazuh agent on the Windows hosts (GPO, SCCM or Intune) and enrolls them to the manager.
+        - The Windows admin enables the audit policies the detections need (Advanced Audit Policy via GPO).
+    network:
+      - Allow TCP 1514 (events) and 1515 (enrollment) from the hosts to the Wazuh manager.
+    collector:
+      - Add the <localfile> block to the agent's ossec.conf (or the agent group's agent.conf on the manager) and restart the agent.
+    verify:
+      - "On the manager: /var/ossec/bin/agent_control -l     # agent is Active"
+      - "Generate a test event (e.g. a failed logon) and search wazuh-alerts-* for data.win.system.eventID"
+    gotchas:
+      - The Security channel only has what the audit policy records. Missing 4688/4624 events are a GPO problem, not a SIEM one.
+      - Use agent groups and centralised agent.conf rather than editing every host's ossec.conf.
+      - High-volume channels (Security on domain controllers) need an event-ID query filter or the agent queue floods.
+
+  wazuh_agent_logfile:
+    title: Wazuh agent reading the log file with a built-in decoder (native)
+    kind: native
+    defaults: {log_format: syslog}
+    wazuh_snippet: |
+      <localfile>
+        <location>{location}</location>
+        <log_format>{log_format}</log_format>
+      </localfile>
+    auth:
+      name: none_local_agent
+      description: The Wazuh agent on the host reads the file locally.
+      human_steps:
+        - Platform installs and enrolls the Wazuh agent on the host.
+        - The service owner confirms the log path and rotation.
+    network:
+      - Allow TCP 1514/1515 from the host to the Wazuh manager.
+    collector:
+      - Add the <localfile> block to the agent's ossec.conf or the group agent.conf, then restart the agent.
+    verify:
+      - "On the manager: /var/ossec/bin/wazuh-logtest, paste a raw line and check phase 2 names the expected decoder"
+    gotchas:
+      - Built-in decoders expect the product's default log format. A customised format will decode partially or not at all; check with wazuh-logtest first.
+      - The agent needs read permission on the file; Wazuh runs as wazuh/ossec, not root, on recent versions.
+      - Rotated files are followed only if the location pattern matches the new name.
+
+  wazuh_remote_syslog:
+    title: Wazuh manager remote syslog with built-in decoders (native)
+    kind: native
+    defaults: {port: 514, protocol: tcp}
+    wazuh_snippet: |
+      <remote>
+        <connection>syslog</connection>
+        <port>{port}</port>
+        <protocol>{protocol}</protocol>
+        <allowed-ips>{source_ips}</allowed-ips>
+      </remote>
+    auth:
+      name: syslog_network_acl
+      description: The manager accepts syslog only from the listed allowed-ips. Plaintext; keep it on the management network.
+      human_steps:
+        - Network team allows {protocol} {port} from the {product} hosts to the Wazuh manager.
+        - The source admin points syslog at the manager (or a Wazuh worker node).
+    network:
+      - Allow {protocol} {port} from the {product} hosts to the Wazuh manager only.
+    collector:
+      - Add the <remote> block to the manager's ossec.conf and restart wazuh-manager.
+    verify:
+      - "sudo tcpdump -ni any port {port} -c 5"
+      - "On the manager: /var/ossec/bin/wazuh-logtest, paste a raw line and check the decoder name"
+    gotchas:
+      - Wazuh remote syslog does not do TLS. For TLS, terminate on rsyslog or Vector and forward locally.
+      - allowed-ips is mandatory for syslog connections; without the source in it, events are dropped silently.
+      - Built-in decoders expect the product's default syslog format. Check with wazuh-logtest before relying on built-in rules.
+
+  wazuh_module_aws:
+    title: Wazuh AWS S3 module (native)
+    kind: native
+    defaults: {aws_type: cloudtrail}
+    wazuh_snippet: |
+      <wodle name="aws-s3">
+        <disabled>no</disabled>
+        <interval>10m</interval>
+        <run_on_start>yes</run_on_start>
+        <skip_on_error>yes</skip_on_error>
+        <bucket type="{aws_type}">
+          <name>{bucket}</name>
+          <iam_role_arn>{iam_role_arn}</iam_role_arn>
+        </bucket>
+      </wodle>
+    auth:
+      name: aws_assume_role_read_only
+      description: The manager assumes a read-only IAM role for the log bucket. No access keys in ossec.conf.
+      human_steps:
+        - The AWS admin creates a role with s3:GetObject/ListBucket on the log bucket that the Wazuh manager's instance role may assume.
+    network:
+      - Allow HTTPS egress from the Wazuh manager to S3 and STS.
+    collector:
+      - Add the wodle block to the manager's ossec.conf and restart wazuh-manager.
+    verify:
+      - "grep aws-s3 /var/ossec/logs/ossec.log | tail     # module runs without errors"
+    gotchas:
+      - The module tracks progress in a local database; rebuilding the manager without it re-reads the bucket.
+      - Bucket type must match the log type (cloudtrail, guardduty, vpcflow, config, alb, ...); a wrong type decodes nothing.
+      - "Large buckets: set only_logs_after, or the first run reads years of history."
+
+  wazuh_module_office365:
+    title: Wazuh Microsoft 365 module (native)
+    kind: native
+    defaults: {}
+    wazuh_snippet: |
+      <office365>
+        <enabled>yes</enabled>
+        <interval>1m</interval>
+        <only_future_events>yes</only_future_events>
+        <api_auth>
+          <tenant_id>{tenant_id}</tenant_id>
+          <client_id>{client_id}</client_id>
+          <client_secret_path>/var/ossec/etc/secrets/m365_client_secret</client_secret_path>
+        </api_auth>
+        <subscriptions>
+          <subscription>Audit.AzureActiveDirectory</subscription>
+          <subscription>Audit.Exchange</subscription>
+          <subscription>Audit.SharePoint</subscription>
+          <subscription>Audit.General</subscription>
+        </subscriptions>
+      </office365>
+    auth:
+      name: m365_app_registration
+      description: An Entra app registration with ActivityFeed.Read on the Office 365 Management API. Its secret is a credential held by the Wazuh manager in a restricted file, owned by platform.
+      human_steps:
+        - The M365 admin enables unified audit logging for the tenant.
+        - The Entra admin registers an app with Office 365 Management APIs ActivityFeed.Read (application) and grants admin consent.
+        - Platform stores the client secret in the secret store and deploys it to client_secret_path (mode 0400); it never goes into ossec.conf or a repo.
+    network:
+      - Allow HTTPS egress from the Wazuh manager to manage.office.com and login.microsoftonline.com.
+    collector:
+      - Add the block to the manager's ossec.conf and restart wazuh-manager.
+    verify:
+      - "grep office365 /var/ossec/logs/ossec.log | tail"
+    gotchas:
+      - Unified audit logging is off by default on some tenants; the API returns nothing until it is on.
+      - Content blobs appear 30 minutes to several hours after the activity.
+      - Rotate the app secret before expiry; an expired secret makes the module silent, so keep the silence alert.
+
+  wazuh_module_github:
+    title: Wazuh GitHub module (native)
+    kind: native
+    defaults: {}
+    wazuh_snippet: |
+      <github>
+        <enabled>yes</enabled>
+        <interval>1m</interval>
+        <time_delay>1m</time_delay>
+        <only_future_events>yes</only_future_events>
+        <api_auth>
+          <org_name>{github_org}</org_name>
+          <api_token>{github_token_from_secret_store}</api_token>
+        </api_auth>
+        <api_parameters>
+          <event_type>all</event_type>
+        </api_parameters>
+      </github>
+    auth:
+      name: github_read_audit_token
+      description: A token with read:audit_log for the organisation. It is a credential held by the Wazuh manager; inject it from the secret store at deploy time.
+      human_steps:
+        - An org owner creates a fine-grained token or GitHub App with read access to the organisation audit log.
+        - Platform injects it into ossec.conf at deploy time from the secret store; the committed config keeps the placeholder.
+    network:
+      - Allow HTTPS egress from the Wazuh manager to api.github.com.
+    collector:
+      - Add the block to the manager's ossec.conf and restart wazuh-manager.
+    verify:
+      - "grep github /var/ossec/logs/ossec.log | tail"
+    gotchas:
+      - The audit log API needs GitHub Enterprise Cloud; other plans return 404.
+      - Tokens expire; an expired token silences the module.
+      - Git events (clone/fetch) are high volume; filter event_type if only web events are needed.
+
+  wazuh_module_gcp:
+    title: Wazuh Google Cloud Pub/Sub module (native)
+    kind: native
+    defaults: {}
+    wazuh_snippet: |
+      <gcp-pubsub>
+        <pull_on_start>yes</pull_on_start>
+        <interval>1m</interval>
+        <project_id>{gcp_project}</project_id>
+        <subscription_name>{gcp_subscription}</subscription_name>
+        <credentials_file>/var/ossec/etc/secrets/gcp_credentials.json</credentials_file>
+      </gcp-pubsub>
+    auth:
+      name: gcp_service_account_subscriber
+      description: A service account with roles/pubsub.subscriber on one subscription. The key file is a credential held by the manager; prefer workload identity where the manager runs in GCP.
+      human_steps:
+        - The GCP admin creates the log sink, topic and subscription for the SIEM.
+        - Platform deploys the service-account credential from the secret store to credentials_file (mode 0400).
+    network:
+      - Allow HTTPS egress from the Wazuh manager to pubsub.googleapis.com.
+    collector:
+      - Add the block to the manager's ossec.conf and restart wazuh-manager.
+    verify:
+      - "grep gcp-pubsub /var/ossec/logs/ossec.log | tail"
+    gotchas:
+      - The sink filter decides what arrives; test it in Logs Explorer first.
+      - Service-account keys are long-lived; rotate them on a schedule or use workload identity.
+      - Pub/Sub redelivers unacked messages; module errors cause duplicates.
+
+  wazuh_module_azure:
+    title: Wazuh Azure logs module (native)
+    kind: native
+    defaults: {}
+    wazuh_snippet: |
+      <wodle name="azure-logs">
+        <disabled>no</disabled>
+        <run_on_start>yes</run_on_start>
+        <log_analytics>
+          <auth_path>/var/ossec/etc/secrets/azure_la_auth</auth_path>
+          <tenantdomain>{tenant_domain}</tenantdomain>
+          <request>
+            <tag>azure-activity</tag>
+            <query>AzureActivity</query>
+            <workspace>{workspace_id}</workspace>
+            <time_offset>1h</time_offset>
+          </request>
+        </log_analytics>
+      </wodle>
+    auth:
+      name: azure_app_log_analytics_reader
+      description: An app registration with Log Analytics Reader on the workspace. Its secret is held by the manager in a restricted file.
+      human_steps:
+        - The Azure admin routes the logs to a Log Analytics workspace (diagnostic settings).
+        - The Entra admin registers an app with Log Analytics Reader on that workspace.
+        - Platform deploys the app credential from the secret store to auth_path (mode 0400).
+    network:
+      - Allow HTTPS egress from the Wazuh manager to api.loganalytics.io and login.microsoftonline.com.
+    collector:
+      - Add the wodle to the manager's ossec.conf and restart wazuh-manager.
+    verify:
+      - "grep azure-logs /var/ossec/logs/ossec.log | tail"
+    gotchas:
+      - Log Analytics ingestion adds minutes of delay; set time_offset and the silence window accordingly.
+      - Querying a whole table on every run is expensive; keep the query narrow.
+      - For high volume, Event Hub (azure_eventhub) scales better than Log Analytics queries.
+
+  wazuh_module_docker:
+    title: Wazuh Docker listener (native)
+    kind: native
+    defaults: {}
+    wazuh_snippet: |
+      <wodle name="docker-listener">
+        <disabled>no</disabled>
+      </wodle>
+    auth:
+      name: none_local_agent
+      description: The Wazuh agent reads Docker engine events through the local socket.
+      human_steps:
+        - Platform installs the Wazuh agent on the Docker hosts and adds the wazuh user to the docker group (equivalent to root; record the risk acceptance).
+    network:
+      - Allow TCP 1514/1515 from the hosts to the Wazuh manager.
+    collector:
+      - Add the wodle to the agent's ossec.conf and restart the agent.
+    verify:
+      - "docker run --rm hello-world, then search wazuh-alerts-* for data.integration: docker"
+    gotchas:
+      - Membership of the docker group is root-equivalent on the host.
+      - This collects engine events (start, exec, pull), not container stdout; use kubernetes_logs or file_tail for application logs.
+      - Rootless Docker uses a different socket path.
+
+  wazuh_module_osquery:
+    title: Wazuh osquery integration (native)
+    kind: native
+    defaults: {}
+    wazuh_snippet: |
+      <wodle name="osquery">
+        <disabled>no</disabled>
+        <run_daemon>yes</run_daemon>
+        <log_path>/var/log/osquery/osqueryd.results.log</log_path>
+        <config_path>/etc/osquery/osquery.conf</config_path>
+        <add_labels>yes</add_labels>
+      </wodle>
+    auth:
+      name: none_local_agent
+      description: The Wazuh agent runs osqueryd locally and reads its results log.
+      human_steps:
+        - Platform installs osquery on the hosts and reviews the query packs (performance and privacy).
+    network:
+      - Allow TCP 1514/1515 from the hosts to the Wazuh manager.
+    collector:
+      - Add the wodle to the agent's ossec.conf and restart the agent.
+    verify:
+      - "tail -n 3 /var/log/osquery/osqueryd.results.log"
+    gotchas:
+      - Badly written query packs cost real CPU on every host; test packs on a canary group.
+      - Differential results only report changes; the first run floods with the full state.
+      - Keep the pack list in version control alongside the agent group config.

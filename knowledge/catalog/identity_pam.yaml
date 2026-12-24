@@ -1,0 +1,484 @@
+# Catalogue: identity providers, directories, SSO, MFA and privileged access management.
+# DRAFT entries unless `curation: curated`; see network_security.yaml header.
+
+version: 1
+
+products:
+  - id: okta
+    vendor: Okta
+    product: Okta Workforce Identity (System Log)
+    category: identity
+    curation: curated
+    knowledge_family: identity_okta_entra
+    aliases: [okta, okta system log, okta sso]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [eventType, actor, outcome], any_keys: [uuid, published], weight: 1.0}
+    transports: [api_poll, http_push]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - "Okta Admin Console > Security > API > Tokens is NOT recommended (long-lived). Create an API Services app with the okta.logs.read scope (OAuth client credentials) instead."
+      - Alternatively use Okta Log Streaming (to AWS EventBridge or Splunk Cloud) where available.
+    key_fields: {}
+    event_types: [user.session.start, user.authentication.auth_via_mfa, user.mfa.factor.deactivate, system.api_token.create]
+    gotchas:
+      - See knowledge/identity_okta_entra.yaml for the curated gotchas.
+
+  - id: microsoft_entra_id
+    vendor: Microsoft
+    product: Entra ID (Azure AD) sign-in and audit logs
+    category: identity
+    curation: curated
+    knowledge_family: identity_okta_entra
+    aliases: [entra, entra id, azure ad, aad, azure active directory, azuread]
+    formats: [json]
+    fingerprints:
+      - {format: [json], match: {category: "^(SignInLogs|AuditLogs|NonInteractiveUserSignInLogs|ServicePrincipalSignInLogs)$"}, weight: 1.0}
+      - {format: [json], keys: [userPrincipalName, appDisplayName, conditionalAccessStatus], weight: 0.9}
+    transports: [azure_eventhub, wazuh_module_office365, wazuh_module_azure]
+    recommended_transport: azure_eventhub
+    wazuh_native: The Wazuh Microsoft 365 module (Audit.AzureActiveDirectory) covers directory audit events; sign-in logs need Event Hub or Log Analytics.
+    setup:
+      - "Entra admin center > Monitoring > Diagnostic settings: add a setting that streams SignInLogs, NonInteractiveUserSignInLogs and AuditLogs to an Event Hub."
+      - Sign-in logs in diagnostic settings need Entra ID P1/P2.
+    key_fields: {}
+    event_types: [SignInLogs, AuditLogs]
+    gotchas:
+      - See knowledge/identity_okta_entra.yaml for the curated gotchas.
+
+  - id: active_directory
+    vendor: Microsoft
+    product: Active Directory domain controllers
+    category: identity
+    aliases: [active directory, ad, domain controller, dc, kerberos, ntlm]
+    formats: [windows_xml, json]
+    fingerprints:
+      - {raw: "Microsoft-Windows-Security-Auditing.*(4768|4769|4771|4776|4728|4732|4756|5136)", weight: 1.0}
+    transports: [wazuh_agent_eventchannel]
+    recommended_transport: wazuh_agent_eventchannel
+    wazuh_native: The Wazuh agent on each domain controller reads the Security channel; the built-in Windows ruleset covers Kerberos, NTLM and group changes.
+    defaults: {channel: Security}
+    setup:
+      - Install the Wazuh agent on every domain controller (missing one DC means missing its authentications).
+      - "Default Domain Controllers Policy: enable Audit Kerberos Authentication Service, Kerberos Service Ticket Operations, Credential Validation, Security Group Management, User Account Management and Directory Service Changes (success and failure)."
+      - "Set SACLs on sensitive objects (AdminSDHolder, Domain Admins) so 5136 directory changes are recorded."
+    key_fields: {}
+    event_types: ["4768/4769 Kerberos TGT/service ticket", "4771/4776 pre-auth/NTLM failures", "4728/4732/4756 group membership", "5136 directory object change"]
+    gotchas:
+      - Every DC must be collected; authentications are logged only on the DC that served them.
+      - "4769 with RC4 encryption (0x17) for service accounts is the Kerberoasting signal; it is noisy in estates with legacy apps."
+      - Directory Service Changes need both the audit policy and SACLs on the objects.
+
+  - id: cyberark_pam_self_hosted
+    vendor: CyberArk
+    product: Privileged Access Manager Self-Hosted (Vault, PVWA, CPM, PSM)
+    category: pam
+    aliases: [cyberark, cyber-ark, cyberark pam, cyberark vault, pas, epv, privileged access security, pvwa, psm, cpm, digital vault]
+    formats: [syslog_cef, cef, syslog_leef, leef]
+    fingerprints:
+      - {format: [syslog_cef, cef, syslog_leef, leef], vendor: "^cyber-?ark$", product: "^vault$", weight: 1.0}
+      - {format: [syslog_cef, cef], vendor: "^cyber-?ark$", weight: 0.8}
+    transports: [syslog_tls, syslog_tcp, syslog_udp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    raw_format: syslog_cef
+    setup:
+      - "On the Vault server, copy the CEF translator shipped with the Vault (Server\\Syslog\\Arcsight.sample.xsl) to the Syslog folder under a stable name, e.g. Server\\Syslog\\Gray-CEF.xsl. Review its field mapping (it decides which cs1..cs5 labels you get)."
+      - "Edit dbparm.ini on the Vault, [SYSLOG] section: SyslogServerIP={collector}, SyslogServerPort={port}, SyslogServerProtocol=TCP (TLS where your Vault version supports it), SyslogTranslatorFile=Syslog\\Gray-CEF.xsl, SyslogMessageCodeFilter=<message codes to send>, UseLegacySyslogFormat=No."
+      - "Start with a SyslogMessageCodeFilter covering logons, failed logons, safe membership changes, user management, password retrieval and CPM change/verify results; widen after reviewing volume."
+      - Restart the PrivateArk Server service in a maintenance window (it restarts the Vault) and confirm in the Vault's trace/italog files that syslog sending started without errors.
+      - "For a DR or cluster Vault, apply the same dbparm.ini settings on every node, or failover silences the source."
+    key_fields:
+      timestamp: [rt, syslog.timestamp]
+      host: [dvchost, dvc, syslog.hostname]
+      src_ip: [shost, src]
+      user_id: [suser]
+      user_name: [suser]
+      action: [act, name]
+      event_type: [deviceEventClassId]
+      target_name: [duser, "Affected User Name", fname]
+      outcome_reason: [reason]
+      rule_name: ["Safe Name"]
+      vendor_severity: [severity]
+      message: [msg, name]
+    status:
+      rules:
+        - {when: {field: act, contains: failure}, status: failure}
+        - {when: {field: name, contains: failure}, status: failure}
+        - {when: {field: act, exists: true}, status: success}
+      default: unknown
+    event_types: ["Logon / Logoff (codes 7/8)", "Failed logon", "Retrieve password", "Add/Update/Delete Owner (safe membership)", "Add/Update User", "CPM Verify/Change Password", "PSM session start/end"]
+    gotchas:
+      - "Field meaning depends on the XSL translator. With the ArcSight sample, cs1..cs5 are labelled (e.g. Affected User Name, Safe Name, Device Type); the parser maps by label, so a customised translator with different labels needs new key_fields."
+      - "Status is derived from the activity text (a 'Failure' marker in act/name). Confirm against real failed-logon samples from your Vault version; if failures are only distinguishable by message code, map deviceEventClassId codes instead."
+      - Message codes are version-specific. Validate SyslogMessageCodeFilter against the message code list in the documentation for your Vault version before go-live.
+      - Changing dbparm.ini requires a Vault service restart; plan it as a change with the PAM owner.
+      - The Vault sends syslog from the Vault server itself, which sits in a hardened network zone. The firewall rule from the Vault to the collector is usually the longest lead-time item.
+
+    starter_detections:
+      - id: cyberark_vault_logon_failure
+        title: CyberArk Vault logon failure
+        description: A logon to the CyberArk Vault failed. Repeated failures for one user or from one station suggest password guessing against the system that holds every privileged credential.
+        level: medium
+        tags: [attack.credential_access, attack.t1110]
+        detection:
+          selection:
+            action|contains: logon
+            status: failure
+          condition: selection
+        falsepositives: [Users mistyping passwords or RADIUS/MFA timeouts]
+      - id: cyberark_safe_member_added
+        title: Member added to a CyberArk safe
+        description: A user or group was granted access to a safe. Safe membership is access to the privileged credentials stored in it; every grant should map to an approved request.
+        level: high
+        tags: [attack.privilege_escalation, attack.t1098]
+        detection:
+          selection:
+            action|contains: [add owner, add safe member, update owner, update safe member]
+            status: success
+          condition: selection
+        falsepositives: [Approved access requests processed by the PAM team]
+      - id: cyberark_vault_user_added
+        title: CyberArk Vault user created
+        description: A new Vault user was created. New Vault users can be given safe access or Vault admin rights; confirm the request.
+        level: high
+        tags: [attack.persistence, attack.t1136]
+        detection:
+          selection:
+            action|contains: add user
+            status: success
+          condition: selection
+        falsepositives: [User provisioning from the directory (LDAP integration)]
+      - id: cyberark_password_retrieved
+        title: Privileged password retrieved from CyberArk
+        description: A user retrieved (showed or copied) a stored privileged password instead of using a brokered session. Track volume per user; bursts, off-hours or unusual safes are suspicious.
+        level: low
+        tags: [attack.credential_access, attack.t1555]
+        detection:
+          selection:
+            action|contains: retrieve password
+            status: success
+          condition: selection
+        falsepositives: [Break-glass procedures, approved manual retrievals]
+
+  - id: cyberark_privilege_cloud
+    vendor: CyberArk
+    product: Privilege Cloud (SaaS PAM)
+    category: pam
+    aliases: [privilege cloud, cyberark cloud, cyberark saas, cyberark privilege cloud]
+    formats: [syslog_cef, cef, json]
+    fingerprints:
+      - {format: [syslog_cef, cef], vendor: "^cyber-?ark$", product: "privilege ?cloud|vault", weight: 0.8}
+    transports: [syslog_tls, api_poll]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    raw_format: syslog_cef
+    setup:
+      - "In the Privilege Cloud / Identity Security Platform admin settings, open the SIEM integration page and add a destination: your collector {collector}, port {port}, TLS, CEF format."
+      - "Privilege Cloud delivers SIEM events through your Privilege Cloud Connector / Secure Tunnel in many deployments; the collector must be reachable from the connector host, not from the internet."
+      - Upload the internal CA (or the collector's certificate) when the SIEM integration wizard asks for it.
+      - Newer tenants can also use the platform audit API; if so, use api_poll with an OAuth service user scoped to audit read only.
+    key_fields:
+      timestamp: [rt, syslog.timestamp]
+      host: [dvchost, syslog.hostname]
+      src_ip: [shost, src]
+      user_id: [suser]
+      action: [act, name]
+      event_type: [deviceEventClassId]
+      target_name: [duser, "Affected User Name"]
+      rule_name: ["Safe Name"]
+      vendor_severity: [severity]
+    event_types: [Vault audit (same activity names as self-hosted), platform audit]
+    gotchas:
+      - The delivery path (connector vs direct) depends on the tenant generation; confirm with CyberArk which applies before opening firewall rules.
+      - Field layout follows the self-hosted CEF translator; re-use the cyberark_pam_self_hosted detections after validating samples.
+      - Tenant-side throttling can delay events; set the silence window generously.
+
+  - id: cyberark_pta
+    vendor: CyberArk
+    product: Privileged Threat Analytics (PTA)
+    category: pam
+    aliases: [pta, cyberark pta, privileged threat analytics]
+    formats: [syslog_cef, cef]
+    fingerprints:
+      - {format: [syslog_cef, cef], vendor: "^cyber-?ark$", product: "^pta$", weight: 1.0}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    raw_format: syslog_cef
+    setup:
+      - "In the PTA web console (or PVWA > Security Events configuration), configure outbound SIEM integration: host {collector}, port {port}, protocol TCP/TLS, format CEF."
+      - PTA alerts are already detections; map them at their PTA severity rather than writing new rules on top.
+    key_fields:
+      timestamp: [rt, syslog.timestamp]
+      host: [dvchost, dhost]
+      src_ip: [src, shost]
+      user_id: [suser, duser]
+      action: [name, act]
+      rule_name: [name]
+      vendor_severity: [severity]
+    event_types: [Suspected credential theft, Unmanaged privileged access, Suspicious activity in PSM session, Kerberos attacks]
+    gotchas:
+      - PTA forwards its own alerts; volume is low but every event matters.
+      - Some PTA detections need DC traffic or Windows event feeds; the SIEM sees only what PTA detects.
+      - Severity is PTA's own scale; review the by_format.cef mapping against it.
+
+  - id: beyondtrust_privileged_remote_access
+    vendor: BeyondTrust
+    product: Privileged Remote Access / Password Safe
+    category: pam
+    aliases: [beyondtrust, bomgar, password safe, pra]
+    formats: [syslog_kv, syslog, syslog_cef, cef]
+    fingerprints:
+      - {format: [syslog_cef, cef], vendor: "beyondtrust|bomgar", weight: 1.0}
+      - {appname: "BG|bomgar|beyondtrust", weight: 0.6}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    setup:
+      - "PRA /appliance interface > Security > Syslog (or /login > Management > Security): set the remote syslog server {collector}, port {port}, TLS, and the message format."
+      - "Password Safe (BeyondInsight): Configuration > General > Connectors / SIEM: add a syslog event forwarder in CEF to {collector}."
+    key_fields:
+      user_id: [suser, who]
+      action: [act, event]
+      src_ip: [src, who_ip]
+    event_types: [session start/end, login, credential checkout, configuration change]
+    gotchas:
+      - PRA appliance syslog and BeyondInsight event forwarding are separate products with separate formats.
+      - Session recordings are not sent; only metadata events.
+      - Credential checkout events are the PAM equivalent of password retrieval; prioritise them.
+
+  - id: delinea_secret_server
+    vendor: Delinea
+    product: Secret Server
+    category: pam
+    aliases: [delinea, thycotic, secret server]
+    formats: [syslog_cef, cef]
+    fingerprints:
+      - {format: [syslog_cef, cef], vendor: "thycotic|delinea", weight: 1.0}
+    transports: [syslog_tls, syslog_tcp]
+    recommended_transport: syslog_tls
+    wazuh_native: null
+    raw_format: syslog_cef
+    setup:
+      - "Admin > Configuration > General (SIEM / Syslog): enable syslog/CEF logging, server {collector}, port {port}, protocol TCP or Secure TCP, and pick the site that sends (Web Server or Engine)."
+      - Choose audit types to forward (secret view, edit, launch, login, role and permission changes).
+    key_fields:
+      user_id: [suser]
+      action: [act, name]
+      target_name: [fname]
+      src_ip: [src]
+    event_types: [Secret view/edit/launch, Login, Role and permission changes]
+    gotchas:
+      - Cloud and on-prem editions configure SIEM forwarding differently.
+      - "'View' of a secret is the retrieval signal; launch is a brokered session."
+      - Distributed engines may send from different IPs than the web servers.
+
+  - id: hashicorp_vault
+    vendor: HashiCorp
+    product: Vault (audit device)
+    category: pam
+    aliases: [vault, hashicorp vault, openbao]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [type, request, auth], match: {type: "^(request|response)$"}, weight: 1.0}
+    transports: [file_tail, syslog_tcp]
+    recommended_transport: file_tail
+    wazuh_native: null
+    defaults: {location: /var/log/vault/audit.log}
+    setup:
+      - "Enable a file audit device on every Vault node: vault audit enable file file_path={location} (needs a Vault token with sudo on sys/audit, run by the Vault admin)."
+      - Rotate the file with logrotate and send SIGHUP to Vault so it reopens the file.
+      - "Add a second audit device (e.g. syslog) if you need redundancy: Vault blocks requests when every audit device fails."
+    key_fields:
+      timestamp: [time]
+      host: [request.remote_address]
+      src_ip: [request.remote_address]
+      user_id: [auth.display_name, auth.entity_id]
+      action: [request.operation, request.path]
+      target_name: [request.path]
+      outcome_reason: [error]
+    status:
+      rules:
+        - {when: {field: error, exists: true}, status: failure}
+        - {when: {field: type, equals: response}, status: success}
+      default: unknown
+    event_types: [request, response]
+    gotchas:
+      - Secrets and tokens are HMAC'd in audit logs by default; do not disable hmac to make logs readable.
+      - Every request appears twice (request and response); count only responses for rates.
+      - If all audit devices fail, Vault stops serving requests. Monitor disk space on the audit path.
+
+  - id: cisco_duo
+    vendor: Cisco
+    product: Duo Security (authentication and admin logs)
+    category: identity
+    aliases: [duo, duo security, duo mfa]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [txid, factor, result], weight: 1.0}
+    transports: [vendor_connector, api_poll]
+    recommended_transport: vendor_connector
+    wazuh_native: null
+    setup:
+      - "Duo Admin Panel > Applications > Protect an Application > Admin API: create an Admin API application with Grant read log only."
+      - Run Duo's log sync tool (duo_log_sync) on the collector, keys from the secret store, writing JSON to {location}.
+    key_fields:
+      timestamp: [isotimestamp, timestamp]
+      host: [application.name]
+      user_id: [user.name, user.key]
+      src_ip: [access_device.ip]
+      action: [event_type, factor]
+      outcome_reason: [reason]
+    status:
+      vendor_field_candidates: [result]
+    event_types: [authentication, administrator, telephony]
+    gotchas:
+      - result is success, denied, fraud or error; 'fraud' means the user reported the push, which is a strong signal. Add it to the status map as failure or a dedicated rule.
+      - The Admin API keeps 180 days of authentication logs but rate limits aggressively.
+      - Admin API keys are integration secrets; restrict to read log.
+
+  - id: google_workspace
+    vendor: Google
+    product: Google Workspace audit (Reports API)
+    category: saas
+    aliases: [google workspace, gsuite, g suite, google admin, gmail audit]
+    formats: [json]
+    fingerprints:
+      - {format: [json], match: {kind: "^admin#reports#activity$"}, weight: 1.0}
+    transports: [api_poll, gcp_pubsub]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - Create a GCP service account with domain-wide delegation for the scope https://www.googleapis.com/auth/admin.reports.audit.readonly, approved by a super admin.
+      - Poll the Reports API activities endpoint per application (login, admin, drive, token) with a stored cursor.
+      - Alternatively share Workspace logs to Google Cloud Logging and use gcp_pubsub.
+    key_fields:
+      timestamp: [id.time]
+      host: [id.applicationName]
+      user_id: [actor.email, actor.profileId]
+      src_ip: [ipAddress]
+      action: [events.0.name]
+      event_type: [events.0.type]
+    event_types: [login, admin, drive, token, saml]
+    gotchas:
+      - Each response item can hold several events; map events.0 only if one event per item is typical, otherwise split.
+      - Reports lag from minutes to hours depending on the application.
+      - Domain-wide delegation is powerful; scope it to the reports readonly scope only.
+
+  - id: auth0
+    vendor: Okta
+    product: Auth0 (customer identity)
+    category: identity
+    aliases: [auth0, ciam]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [log_id, type, date], any_keys: [client_id, client_name], weight: 1.0}
+    transports: [http_push]
+    recommended_transport: http_push
+    wazuh_native: null
+    setup:
+      - "Auth0 Dashboard > Monitoring > Streams: create a Custom Webhook stream to https://{collector}:{port}/ with an Authorization header your proxy validates, content format JSON Lines."
+      - Filter the stream to security-relevant categories (login failures, signups, API operations) if volume is high.
+    key_fields:
+      timestamp: [date]
+      host: [client_name, hostname]
+      user_id: [user_id, user_name]
+      src_ip: [ip]
+      action: [type]
+      outcome_reason: [description]
+    status:
+      vendor_field_candidates: [type]
+    event_types: ["s (success login)", "f (failed login)", "fp (wrong password)", "limit_wc (blocked IP)", "sapi (management API)"]
+    gotchas:
+      - type is a short code (f, fp, s, sapi...); map the codes you care about to status in a by_source severity/status review.
+      - Streams pause after repeated delivery failures; the dashboard shows the paused state, the SIEM sees silence.
+      - Tenant logs include customer PII (emails); decide masking before go-live.
+
+  - id: jumpcloud
+    vendor: JumpCloud
+    product: JumpCloud Directory Insights
+    category: identity
+    aliases: [jumpcloud, directory insights]
+    formats: [json]
+    fingerprints:
+      - {format: [json], keys: [event_type, initiated_by, service], weight: 1.0}
+    transports: [api_poll]
+    recommended_transport: api_poll
+    wazuh_native: null
+    setup:
+      - Create a read-only administrator API key for Directory Insights (store it in the secret store; JumpCloud keys are long-lived, rotate them).
+      - Poll the Directory Insights events endpoint by service (directory, sso, radius, systems) with a stored cursor.
+    key_fields:
+      timestamp: [timestamp]
+      user_id: [initiated_by.username, initiated_by.email]
+      src_ip: [client_ip]
+      action: [event_type]
+      event_type: [service]
+    status:
+      vendor_field_candidates: [success]
+    event_types: [user_login_attempt, sso_auth, admin_login_attempt, user_update]
+    gotchas:
+      - success is a boolean; the status map expects true/false strings, add them in review.
+      - API keys belong to an admin account; use a dedicated read-only admin.
+      - Events are retained for 90 days.
+
+  - id: keycloak
+    vendor: Red Hat
+    product: Keycloak / Red Hat build of Keycloak
+    category: identity
+    aliases: [keycloak, rh-sso, red hat sso]
+    formats: [json, syslog_kv]
+    fingerprints:
+      - {format: [json], keys: [type, realmId], any_keys: [clientId, userId], weight: 1.0}
+    transports: [file_tail, syslog_tcp]
+    recommended_transport: file_tail
+    wazuh_native: null
+    setup:
+      - "In the realm, enable user events and admin events (Realm settings > Events), with the jboss-logging listener."
+      - "Configure JSON console/file logging (quarkus log handlers) and set the org.keycloak.events category to DEBUG so events reach the log."
+    key_fields:
+      timestamp: [time, timestamp]
+      host: [realmId]
+      user_id: [userId, details.username]
+      src_ip: [ipAddress]
+      action: [type]
+      outcome_reason: [error]
+    status:
+      rules:
+        - {when: {field: error, exists: true}, status: failure}
+        - {when: {field: type, contains: error}, status: failure}
+      default: success
+    event_types: [LOGIN, LOGIN_ERROR, REGISTER, UPDATE_PASSWORD, admin events]
+    gotchas:
+      - Events are only logged if the jboss-logging listener is enabled per realm.
+      - Admin events need 'include representation' off unless you want object payloads (PII) in the SIEM.
+      - The event logger category level decides whether events reach the log at all.
+
+  - id: ping_federate
+    vendor: Ping Identity
+    product: PingFederate
+    category: identity
+    aliases: [ping, pingfederate, ping identity, pingone]
+    formats: [syslog, syslog_cef, cef, json]
+    fingerprints:
+      - {format: [cef, syslog_cef], vendor: "ping ?identity", weight: 1.0}
+    transports: [syslog_tcp, file_tail]
+    recommended_transport: syslog_tcp
+    wazuh_native: null
+    setup:
+      - "Configure the audit log appender in log4j2.xml (SecurityAudit2File or a Syslog appender) to send to {collector}:{port}, ideally in CEF or JSON layout."
+      - Restart PingFederate nodes one at a time.
+    key_fields:
+      user_id: [suser, subject]
+      src_ip: [src, ip]
+      action: [act, event]
+      outcome_reason: [reason]
+    status:
+      vendor_field_candidates: [outcome, status]
+    event_types: [AUTHN_ATTEMPT, SSO, OAuth token issuance, admin changes]
+    gotchas:
+      - The admin audit log (admin console changes) is a separate appender from runtime audit.
+      - Clustered nodes each log separately.
+      - PingOne (SaaS) uses webhooks/APIs, not log4j.
